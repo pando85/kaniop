@@ -89,6 +89,7 @@ pub fn example() -> Kanidm {
                     ])),
                     ..Default::default()
                 }),
+                priority_class_name: Some("platform-critical".to_string()),
                 node_selector: Some(BTreeMap::from([(
                     "kubernetes.io/arch".to_string(),
                     "arm64".to_string(),
@@ -313,6 +314,7 @@ pub fn example() -> Kanidm {
             host_network: Some(false),
             ip_family: IpFamily::default(),
             runtime_class_name: Some("gvisor".to_string()),
+            priority_class_name: Some("platform-high".to_string()),
             automount_service_account_token: Some(false),
             enable_service_links: false,
             host_users: Some(false),

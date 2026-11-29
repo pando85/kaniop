@@ -18,6 +18,8 @@ tests:
           value: kaniop
       - notExists:
           path: spec.template.spec.imagePullSecrets
+      - notExists:
+          path: spec.template.spec.priorityClassName
       - equal:
           path: spec.template.spec.containers[0].name
           value: kaniop
@@ -266,3 +268,11 @@ tests:
           value:
             - --sample-ratio=0.5
             - --leader-election
+
+  - it: Should render a custom priority class
+    set:
+      priorityClassName: platform-high
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: platform-high

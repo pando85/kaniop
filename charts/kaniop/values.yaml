@@ -192,6 +192,10 @@ tolerations: []
 ## More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
 runtimeClassName: ""
 
+## Name of an existing Kubernetes PriorityClass for the operator pods.
+## If unset or empty, Kubernetes uses its default priority.
+priorityClassName: ""
+
 dnsConfig: {}
 # nameservers:
 #   - 1.2.3.4

@@ -69,6 +69,31 @@ spec:
 The operator-managed `kanidm.kaniop.rs/tls-secret-hash` annotation always takes
 precedence over user-provided values.
 
+## Pod Priority
+
+Use `spec.priorityClassName` to assign a Kubernetes PriorityClass to all Kanidm
+server pods. A replica group can override it with its own `priorityClassName`:
+
+```yaml
+spec:
+  domain: idm.example.com
+  priorityClassName: platform-high
+  replicaGroups:
+    - name: default
+      replicas: 1
+      priorityClassName: platform-critical
+```
+
+The named PriorityClasses must already exist in the cluster. If both fields are
+omitted, Kubernetes uses its default priority. An explicit empty string on a
+replica group overrides the cluster-wide class and restores Kubernetes' default
+priority for that group. Kubernetes resolves the numeric priority during Pod
+admission; Kaniop does not set it. Changing the effective class changes the
+StatefulSet Pod template and is subject to its normal rollout behavior.
+
+Set the separate Helm value `priorityClassName` to assign a PriorityClass to the
+Kaniop operator Deployment itself.
+
 ## Outgoing Email
 
 Set `spec.mailSender` on a `Kanidm` resource to deploy a single

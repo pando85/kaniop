@@ -361,6 +361,11 @@ pub struct KanidmSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_class_name: Option<String>,
 
+    /// Name of the Kubernetes PriorityClass for Kanidm server pods.
+    /// A replica group can override this value. If unset, Kubernetes uses its default priority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<String>,
+
     /// AutomountServiceAccountToken indicates whether a service account token should be automatically mounted.
     /// If not specified, defaults to true (the token is mounted).
     /// Setting this to false is recommended for security-sensitive applications.
@@ -612,6 +617,11 @@ pub struct ReplicaGroup {
     /// Defines the resources requests and limits of the kanidm' container.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceRequirements>,
+
+    /// Name of the Kubernetes PriorityClass for pods in this replica group.
+    /// Overrides the cluster-wide priorityClassName when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<String>,
 
     /// Defines on which Nodes the Pods are scheduled.
     #[serde(skip_serializing_if = "Option::is_none")]
