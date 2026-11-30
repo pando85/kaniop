@@ -85,6 +85,31 @@ spec:
     queuePollIntervalSeconds: 5
 ```
 
+### Mail sender security context
+
+The generated mail-sender container defaults to `allowPrivilegeEscalation: false`
+and `capabilities.drop: ["ALL"]`. It defaults to `runAsNonRoot: true` and
+`seccompProfile.type: RuntimeDefault` when these settings are not already
+specified at pod level. The existing pod-level `spec.securityContext` and
+default UID (65534 when no pod security context is supplied) are unchanged.
+
+Use `spec.mailSender.securityContext` to customize the container independently
+of the Kanidm server. Omitted fields keep their defaults, including omitted
+fields inside `capabilities`. Explicit overrides must still comply with the
+namespace's Pod Security policy.
+
+```yaml
+spec:
+  mailSender:
+    relay: smtps://smtp.example.com:465
+    fromAddress: kanidm@example.com
+    securityContext:
+      readOnlyRootFilesystem: true
+```
+
+A read-only root filesystem is opt-in; verify that your tools image supports it.
+The pod must also have a non-root identity compatible with the selected image.
+
 To suppress routine empty-queue INFO messages, set the optional
 `spec.mailSender.logLevel` field to `warn`:
 
