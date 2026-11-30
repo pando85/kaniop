@@ -372,6 +372,11 @@ impl StatefulSetExt for Kanidm {
                         automount_service_account_token: self.spec.automount_service_account_token,
                         host_users: self.spec.host_users,
                         runtime_class_name: self.spec.runtime_class_name.clone(),
+                        priority_class_name: replica_group
+                            .priority_class_name
+                            .as_ref()
+                            .or(self.spec.priority_class_name.as_ref())
+                            .cloned(),
                         ..PodSpec::default()
                     }),
                 },
@@ -1115,6 +1120,31 @@ mod tests {
             ..Default::default()
         };
         (kanidm, replica_group)
+    }
+
+    #[test]
+    fn test_create_statefulset_priority_class_precedence() {
+        for (global, group, expected) in [
+            (None, None, None),
+            (Some("platform-high"), None, Some("platform-high")),
+            (None, Some("platform-critical"), Some("platform-critical")),
+            (
+                Some("platform-high"),
+                Some("platform-critical"),
+                Some("platform-critical"),
+            ),
+            (Some("platform-high"), Some(""), Some("")),
+        ] {
+            let (mut kanidm, mut replica_group) = create_kanidm_with_replica_group();
+            kanidm.spec.priority_class_name = global.map(str::to_owned);
+            replica_group.priority_class_name = group.map(str::to_owned);
+            let sts = kanidm
+                .create_statefulset(&replica_group, None, None)
+                .unwrap();
+            let pod_spec = sts.spec.unwrap().template.spec.unwrap();
+            assert_eq!(pod_spec.priority_class_name.as_deref(), expected);
+            assert_eq!(pod_spec.priority, None);
+        }
     }
 
     #[test]

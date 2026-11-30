@@ -132,6 +132,9 @@ spec:
     #   requests:
     #     cpu: 100m
     #     memory: 64Mi
+    # # Name of the Kubernetes PriorityClass for pods in this replica group.
+    # # Overrides the cluster-wide priorityClassName when set.
+    # priorityClassName: platform-critical
     # # Defines on which Nodes the Pods are scheduled.
     # nodeSelector:
     #   kubernetes.io/arch: arm64
@@ -837,6 +840,10 @@ spec:
   # # class with an empty definition that uses the default runtime handler.
   # # More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
   # runtimeClassName: gvisor
+
+  # # Name of the Kubernetes PriorityClass for Kanidm server pods.
+  # # A replica group can override this value. If unset, Kubernetes uses its default priority.
+  # priorityClassName: platform-high
 
   # # AutomountServiceAccountToken indicates whether a service account token should be automatically mounted.
   # # If not specified, defaults to true (the token is mounted).
