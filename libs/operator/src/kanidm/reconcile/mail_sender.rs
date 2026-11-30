@@ -1236,9 +1236,11 @@ fn generate_extended_mail_sender_labels(kanidm: &Kanidm) -> BTreeMap<String, Str
 #[cfg(test)]
 mod tests {
     use super::{
-        create_deployment, default_mail_sender_image, group_contains_member, toml_basic_string,
+        create_deployment, default_mail_sender_image, group_contains_member,
+        mail_sender_deployment_readiness, toml_basic_string,
     };
     use crate::kanidm::crd::{CaBundleRef, Kanidm, MailSenderLogLevel, MailSenderSpec};
+    use k8s_openapi::api::apps::v1::Deployment;
     use k8s_openapi::api::core::v1::ConfigMap;
     use kanidm_client::KanidmClientBuilder;
     use openssl::asn1::Asn1Time;

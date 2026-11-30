@@ -531,11 +531,14 @@ e2e_test!(mail_sender_without_smtp_auth, {
         })
         .await;
 
-        poll_until("mail sender ready status after security context rollout", || async {
-            let kanidm = kanidm_api.get(name).await.ok()?;
-            let current = get_mail_sender_status(&kanidm)?;
-            (current.ready && current.reason.as_deref() == Some("Ready")).then_some(())
-        })
+        poll_until(
+            "mail sender ready status after security context rollout",
+            || async {
+                let kanidm = kanidm_api.get(name).await.ok()?;
+                let current = get_mail_sender_status(&kanidm)?;
+                (current.ready && current.reason.as_deref() == Some("Ready")).then_some(())
+            },
+        )
         .await;
         assert_eq!(
             get_mail_sender_status(&kanidm_api.get(name).await.unwrap())
