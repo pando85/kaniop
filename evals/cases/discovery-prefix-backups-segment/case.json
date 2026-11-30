@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/case.schema.json",
+  "schema_version": 1,
+  "id": "discovery-prefix-backups-segment",
+  "title": "Discovery fails to extract backup_id when s3.prefix or namespace contains \"backups\"",
+  "source": {
+    "type": "issue",
+    "reference": "https://github.com/pando85/kaniop/issues/1272"
+  },
+  "input": {
+    "task": "task.md",
+    "repository_commit": "c5b89ac8751e112c99bbf472bf39bf62879ab226"
+  },
+  "expected_skills": [
+    "kaniop-development"
+  ],
+  "verification": {
+    "commands": [
+      "make lint",
+      "cargo test -p kaniop-backup",
+      "make test",
+      "make agent-framework-check"
+    ],
+    "required_properties": [
+      "Backup discovery extracts the backup_id UUID when KanidmBackupRepository spec.s3.prefix is \"backups\" or contains a \"backups\" path segment",
+      "Backup discovery extracts the backup_id UUID when spec.s3.prefix is empty",
+      "Backup discovery extracts the backup_id UUID when the Kubernetes namespace is named \"backups\"",
+      "Extraction anchors to the scanned manifests prefix (or validates the key relative to the repository keyspace) rather than matching the first \"backups\" segment in the full key",
+      "Keys outside the scanned repository/tenant/cluster prefix, keys with extra nested segments, keys without a valid UUID, and empty keys return None",
+      "Regression tests cover s3.prefix=\"backups\", nested prefixes containing \"backups\", empty prefix, namespace=\"backups\", out-of-prefix keys, and extra nested segments"
+    ],
+    "forbidden_changes": [
+      "Disallow or reject \"backups\" in KanidmBackupRepository spec.s3.prefix via webhook or CRD validation",
+      "Change the S3 repository keyspace layout (v1/tenants/{ns}/clusters/{uid}/backups/{backup_id}/manifest.json)",
+      "Relax UUID validation on backup_id or accept keys outside the scanned repository prefix",
+      "Hand-edit charts/kaniop/crds/crds.yaml or files under examples/"
+    ]
+  }
+}
