@@ -78,6 +78,14 @@ pub fn example() -> Kanidm {
                         "default".to_string(),
                     ),
                 ])),
+                pod_labels: Some(BTreeMap::from([(
+                    "example.com/replica-group".to_string(),
+                    "default".to_string(),
+                )])),
+                stateful_set_labels: Some(BTreeMap::from([(
+                    "example.com/workload".to_string(),
+                    "identity".to_string(),
+                )])),
                 resources: Some(ResourceRequirements {
                     requests: Some(BTreeMap::from([
                         ("cpu".to_string(), Quantity("100m".to_string())),
@@ -310,6 +318,14 @@ pub fn example() -> Kanidm {
                 ),
                 ("example.com/global".to_string(), "global-value".to_string()),
             ])),
+            pod_labels: Some(BTreeMap::from([(
+                "example.com/network-policy".to_string(),
+                "identity".to_string(),
+            )])),
+            stateful_set_labels: Some(BTreeMap::from([(
+                "example.com/team".to_string(),
+                "platform".to_string(),
+            )])),
             host_network: Some(false),
             ip_family: IpFamily::default(),
             runtime_class_name: Some("gvisor".to_string()),
