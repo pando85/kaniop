@@ -20,7 +20,7 @@ use std::sync::Arc;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
 use k8s_openapi::api::core::v1::{
     ConfigMap, ConfigMapVolumeSource, Container, EnvVar, KeyToPath, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Secret, SecretVolumeSource, Volume, VolumeMount,
+    PodTemplateSpec, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
 };
 use kanidm_client::{ClientError, KanidmClient};
 use kanidm_proto::internal::OperationError;
@@ -692,6 +692,29 @@ fn default_mail_sender_image(server_image: &str) -> Result<String> {
     Ok(format!("kanidm/tools:{tag}"))
 }
 
+/// Default only missing container fields, preserving explicit overrides and pod-level
+/// runAsNonRoot and seccomp settings. Keep the existing pod UID/GID behavior.
+fn mail_sender_security_context(kanidm: &Kanidm, spec: &MailSenderSpec) -> SecurityContext {
+    let pod = kanidm.spec.security_context.as_ref();
+    let mut security = spec.security_context.clone().unwrap_or_default();
+    security.allow_privilege_escalation.get_or_insert(false);
+    security
+        .capabilities
+        .get_or_insert_with(Default::default)
+        .drop
+        .get_or_insert_with(|| vec!["ALL".to_string()]);
+    if pod.and_then(|context| context.run_as_non_root).is_none() {
+        security.run_as_non_root.get_or_insert(true);
+    }
+    if pod.and_then(|context| context.seccomp_profile.as_ref()).is_none() {
+        security.seccomp_profile.get_or_insert_with(|| SeccompProfile {
+            type_: "RuntimeDefault".to_string(),
+            ..Default::default()
+        });
+    }
+    security
+}
+
 fn create_deployment(
     kanidm: &Kanidm,
     name: &str,
@@ -746,6 +769,7 @@ fn create_deployment(
             format!("/data/config/{MAIL_CONFIG_KEY}"),
         ]),
         resources: spec.resources.clone(),
+        security_context: Some(mail_sender_security_context(kanidm, spec)),
         volume_mounts: Some(vec![VolumeMount {
             name: "config".to_string(),
             mount_path: "/data/config".to_string(),
@@ -1171,6 +1195,98 @@ mod tests {
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    fn security_context_test_pod(overrides: serde_json::Value) -> serde_json::Value {
+        let mut resource = json!({
+            "apiVersion": "kaniop.rs/v1beta1",
+            "kind": "Kanidm",
+            "metadata": {"name": "idm", "namespace": "default"},
+            "spec": {
+                "domain": "idm.example.com",
+                "replicaGroups": [{"name": "default", "replicas": 1}],
+                "mailSender": {
+                    "relay": "smtps://smtp.example.com",
+                    "fromAddress": "kanidm@example.com"
+                }
+            }
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            if key == "mailSenderSecurityContext" {
+                resource["spec"]["mailSender"]["securityContext"] = value.clone();
+            } else {
+                resource["spec"][key] = value.clone();
+            }
+        }
+        let kanidm: Kanidm = serde_json::from_value(resource).unwrap();
+        let deployment = create_deployment(
+            &kanidm,
+            "idm-mail-sender",
+            kanidm.spec.mail_sender.as_ref().unwrap(),
+            "idm-mail-sender-config",
+            None,
+            None,
+        )
+        .unwrap();
+        serde_json::to_value(deployment.spec.unwrap().template.spec.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mail_sender_defaults_satisfy_restricted_security_context() {
+        let pod = security_context_test_pod(json!({}));
+        let security = &pod["containers"][0]["securityContext"];
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+        assert_eq!(security["runAsNonRoot"], true);
+        assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+        assert_eq!(pod["securityContext"]["runAsUser"], 65534);
+        assert_eq!(pod["automountServiceAccountToken"], false);
+    }
+
+    #[test]
+    fn mail_sender_partial_override_keeps_defaults() {
+        let pod = security_context_test_pod(json!({
+            "mailSenderSecurityContext": {
+                "readOnlyRootFilesystem": true,
+                "runAsUser": 12345,
+                "runAsGroup": 12345,
+                "capabilities": {"add": ["NET_BIND_SERVICE"]}
+            }
+        }));
+        let security = &pod["containers"][0]["securityContext"];
+        assert_eq!(security["readOnlyRootFilesystem"], true);
+        assert_eq!(security["runAsUser"], 12345);
+        assert_eq!(security["runAsGroup"], 12345);
+        assert_eq!(security["capabilities"]["add"], json!(["NET_BIND_SERVICE"]));
+        assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+    }
+
+    #[test]
+    fn mail_sender_preserves_pod_security_context_and_explicit_overrides() {
+        let pod_context = json!({
+            "runAsNonRoot": true,
+            "runAsUser": 12345,
+            "seccompProfile": {"type": "Localhost", "localhostProfile": "custom.json"}
+        });
+        let pod = security_context_test_pod(json!({"securityContext": pod_context}));
+        assert_eq!(pod["securityContext"], pod_context);
+        let security = &pod["containers"][0]["securityContext"];
+        assert!(security.get("seccompProfile").is_none());
+        assert!(security.get("runAsNonRoot").is_none());
+
+        let pod = security_context_test_pod(json!({
+            "securityContext": pod_context,
+            "mailSenderSecurityContext": {
+                "seccompProfile": {"type": "RuntimeDefault"},
+                "allowPrivilegeEscalation": true
+            }
+        }));
+        let security = &pod["containers"][0]["securityContext"];
+        assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+        assert_eq!(security["allowPrivilegeEscalation"], true);
+        assert_eq!(security["capabilities"]["drop"], json!(["ALL"]));
+    }
 
     #[test]
     fn smtp_auth_is_optional_in_generated_mail_sender_config() {
