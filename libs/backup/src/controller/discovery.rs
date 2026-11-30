@@ -954,17 +954,17 @@ async fn reconcile_discovered_backups(
 
     let repo_path = RepositoryPath::new(&repository.spec.s3.bucket, &repository.spec.s3.prefix)
         .map_err(|e| Error::MissingData(format!("invalid repository path: {e}")))?;
+    // The discover Job lists exactly one tenant subtree, built by the same helper the data
+    // mover uses, so both pruning and backup_id extraction anchor to that exact prefix.
+    // `namespaceUid` carries the namespace identity the producer was given (see issue #1084);
+    // matching it here keeps a keyspace divergence from turning absence-of-evidence into
+    // deletes under a path the scan never covered.
+    let scanned_prefix = repo_path
+        .manifests_prefix(namespace_name, kanidm_uid)
+        .map_err(|e| Error::MissingData(format!("invalid discovery prefix: {e}")))?;
 
     let mut pruned_count = 0u64;
     if snapshot_supports_pruning(discovery) {
-        // The discover Job lists exactly one tenant subtree, built by the same helper the data
-        // mover uses, so the prune can only judge records that snapshot could actually have seen.
-        // `namespaceUid` carries the namespace identity the producer was given (see issue #1084);
-        // matching it here keeps a keyspace divergence from turning absence-of-evidence into
-        // deletes under a path the scan never covered.
-        let scanned_prefix = repo_path
-            .manifests_prefix(namespace_name, kanidm_uid)
-            .map_err(|e| Error::MissingData(format!("invalid discovery prefix: {e}")))?;
         let discovered_keys: HashSet<String> = discovery.manifest_keys.iter().cloned().collect();
         let dangling: HashSet<String> = dangling_discovered_backups(
             &existing_backups.items,
@@ -1046,7 +1046,7 @@ async fn reconcile_discovered_backups(
             continue;
         }
 
-        let backup_id = extract_backup_id_from_manifest_key(manifest_key);
+        let backup_id = extract_backup_id_from_manifest_key(&scanned_prefix, manifest_key);
         let Some(backup_id) = backup_id else {
             warn!(
                 key = manifest_key,
@@ -1177,11 +1177,14 @@ fn dangling_discovered_backups(
         .collect()
 }
 
-fn extract_backup_id_from_manifest_key(manifest_key: &str) -> Option<String> {
-    let parts: Vec<&str> = manifest_key.split('/').collect();
-    let backups_idx = parts.iter().position(|&p| p == "backups")?;
-    let backup_dir = parts.get(backups_idx + 1)?;
-    if backup_dir.is_empty() {
+fn extract_backup_id_from_manifest_key(
+    manifests_prefix: &str,
+    manifest_key: &str,
+) -> Option<String> {
+    let backup_dir = manifest_key
+        .strip_prefix(manifests_prefix)?
+        .strip_suffix("/manifest.json")?;
+    if backup_dir.is_empty() || backup_dir.contains('/') {
         return None;
     }
     uuid::Uuid::parse_str(backup_dir)
@@ -1933,28 +1936,110 @@ mod tests {
 
     #[test]
     fn extract_backup_id_from_valid_key() {
+        let prefix = RepositoryPath::new("bucket", "prod")
+            .unwrap()
+            .manifests_prefix("ns", "k")
+            .unwrap();
         let key = "prod/v1/tenants/ns/clusters/k/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
-        let id = extract_backup_id_from_manifest_key(key);
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
         assert_eq!(id, Some("019c7c76-f423-7a12-8f41-2bea7588a303".to_string()));
     }
 
     #[test]
     fn extract_backup_id_from_key_without_backups_segment() {
+        let prefix = RepositoryPath::new("bucket", "prod")
+            .unwrap()
+            .manifests_prefix("ns", "k")
+            .unwrap();
         let key = "prod/v1/tenants/ns/clusters/k/manifest.json";
-        let id = extract_backup_id_from_manifest_key(key);
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
         assert!(id.is_none());
     }
 
     #[test]
     fn extract_backup_id_from_key_with_invalid_uuid() {
+        let prefix = RepositoryPath::new("bucket", "prod")
+            .unwrap()
+            .manifests_prefix("ns", "k")
+            .unwrap();
         let key = "prod/v1/tenants/ns/clusters/k/backups/not-a-uuid/manifest.json";
-        let id = extract_backup_id_from_manifest_key(key);
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
         assert!(id.is_none());
     }
 
     #[test]
     fn extract_backup_id_from_empty_key() {
-        let id = extract_backup_id_from_manifest_key("");
+        let prefix = RepositoryPath::new("bucket", "prod")
+            .unwrap()
+            .manifests_prefix("ns", "k")
+            .unwrap();
+        let id = extract_backup_id_from_manifest_key(&prefix, "");
+        assert!(id.is_none());
+    }
+
+    #[test]
+    fn extract_backup_id_when_prefix_is_backups() {
+        let prefix = RepositoryPath::new("kanidm", "backups")
+            .unwrap()
+            .manifests_prefix("kanidm", "9e630aed-3a61-4418-b711-e6030fb67b51")
+            .unwrap();
+        let key = "backups/v1/tenants/kanidm/clusters/9e630aed-3a61-4418-b711-e6030fb67b51/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
+        assert_eq!(id, Some("019c7c76-f423-7a12-8f41-2bea7588a303".to_string()));
+    }
+
+    #[test]
+    fn extract_backup_id_when_nested_prefix_contains_backups() {
+        let prefix = RepositoryPath::new("kanidm", "env/backups/kanidm")
+            .unwrap()
+            .manifests_prefix("kanidm", "9e630aed-3a61-4418-b711-e6030fb67b51")
+            .unwrap();
+        let key = "env/backups/kanidm/v1/tenants/kanidm/clusters/9e630aed-3a61-4418-b711-e6030fb67b51/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
+        assert_eq!(id, Some("019c7c76-f423-7a12-8f41-2bea7588a303".to_string()));
+    }
+
+    #[test]
+    fn extract_backup_id_when_prefix_is_empty() {
+        let prefix = RepositoryPath::new("kanidm", "")
+            .unwrap()
+            .manifests_prefix("kanidm", "9e630aed-3a61-4418-b711-e6030fb67b51")
+            .unwrap();
+        let key = "v1/tenants/kanidm/clusters/9e630aed-3a61-4418-b711-e6030fb67b51/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
+        assert_eq!(id, Some("019c7c76-f423-7a12-8f41-2bea7588a303".to_string()));
+    }
+
+    #[test]
+    fn extract_backup_id_when_namespace_is_backups() {
+        let prefix = RepositoryPath::new("kanidm", "backups")
+            .unwrap()
+            .manifests_prefix("backups", "9e630aed-3a61-4418-b711-e6030fb67b51")
+            .unwrap();
+        let key = "backups/v1/tenants/backups/clusters/9e630aed-3a61-4418-b711-e6030fb67b51/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
+        assert_eq!(id, Some("019c7c76-f423-7a12-8f41-2bea7588a303".to_string()));
+    }
+
+    #[test]
+    fn extract_backup_id_rejects_key_outside_scanned_prefix() {
+        let prefix = RepositoryPath::new("kanidm", "backups")
+            .unwrap()
+            .manifests_prefix("kanidm", "k")
+            .unwrap();
+        let key = "other/v1/tenants/kanidm/clusters/k/backups/019c7c76-f423-7a12-8f41-2bea7588a303/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
+        assert!(id.is_none());
+    }
+
+    #[test]
+    fn extract_backup_id_rejects_extra_nested_segments() {
+        let prefix = RepositoryPath::new("kanidm", "prod")
+            .unwrap()
+            .manifests_prefix("ns", "k")
+            .unwrap();
+        let key = "prod/v1/tenants/ns/clusters/k/backups/019c7c76-f423-7a12-8f41-2bea7588a303/nested/manifest.json";
+        let id = extract_backup_id_from_manifest_key(&prefix, key);
         assert!(id.is_none());
     }
 
