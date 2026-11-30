@@ -9,9 +9,9 @@ use kaniop_operator::kanidm::reconcile::mail_sender::{
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{Namespace, Pod, Secret, SecurityContext};
 use k8s_openapi::jiff::Timestamp;
-use kube::api::{DeleteParams, ObjectMeta, Patch, PatchParams};
+use kube::api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams};
 use kube::runtime::{conditions, wait::Condition};
 use kube::{Api, Client, ResourceExt};
 use serde_json::json;
@@ -210,7 +210,59 @@ e2e_test!(mail_sender_create, {
         .unwrap();
     let deployment_spec = deployment.spec.unwrap();
     assert_eq!(deployment_spec.replicas, Some(1));
-    let container = &deployment_spec.template.spec.unwrap().containers[0];
+    let pod_spec = deployment_spec.template.spec.unwrap();
+    let container = &pod_spec.containers[0];
+    let security = container.security_context.as_ref().unwrap();
+    assert_eq!(security.allow_privilege_escalation, Some(false));
+    assert_eq!(
+        security.capabilities.as_ref().unwrap().drop.as_deref(),
+        Some(&["ALL".to_string()][..])
+    );
+
+    // Submit the real generated pod spec to restricted Pod Security Admission
+    // without changing the shared namespace or starting a second mail sender.
+    let namespace = "mail-sender-restricted-pss";
+    let namespaces = Api::<Namespace>::all(s.client.clone());
+    namespaces
+        .create(
+            &PostParams::default(),
+            &Namespace {
+                metadata: ObjectMeta {
+                    name: Some(namespace.to_string()),
+                    labels: Some(BTreeMap::from([(
+                        "pod-security.kubernetes.io/enforce".to_string(),
+                        "restricted".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pods = Api::<Pod>::namespaced(s.client.clone(), namespace);
+    let admission = pods
+        .create(
+            &PostParams {
+                dry_run: true,
+                ..Default::default()
+            },
+            &Pod {
+                metadata: ObjectMeta {
+                    name: Some("mail-sender".to_string()),
+                    ..Default::default()
+                },
+                spec: Some(pod_spec.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+    namespaces
+        .delete(namespace, &DeleteParams::default())
+        .await
+        .unwrap();
+    admission.expect("generated mail sender must pass restricted Pod Security Admission");
+
     let expected_image = format!(
         "kanidm/tools:{}",
         crate::kanidm::get_dependency_version().unwrap()
@@ -375,6 +427,10 @@ e2e_test!(mail_sender_without_smtp_auth, {
         relay: "smtp://smtp-relay.example.com:587".to_string(),
         credentials_secret: None,
         from_address: "kanidm@example.com".to_string(),
+        security_context: Some(SecurityContext {
+            run_as_group: Some(65534),
+            ..Default::default()
+        }),
         ..Default::default()
     });
     kanidm.metadata.managed_fields = None;
@@ -391,6 +447,18 @@ e2e_test!(mail_sender_without_smtp_auth, {
 
     let status = get_mail_sender_status(&kanidm_api.get(name).await.unwrap()).unwrap();
     assert!(status.ready);
+    let deployment = Api::<Deployment>::namespaced(s.client.clone(), "default")
+        .get(&status.deployment_name)
+        .await
+        .unwrap();
+    let pod_spec = deployment.spec.unwrap().template.spec.unwrap();
+    let security = pod_spec.containers[0].security_context.as_ref().unwrap();
+    assert_eq!(security.run_as_group, Some(65534));
+    assert_eq!(security.allow_privilege_escalation, Some(false));
+    assert_eq!(
+        security.capabilities.as_ref().unwrap().drop.as_deref(),
+        Some(&["ALL".to_string()][..])
+    );
     let secret_api = Api::<Secret>::namespaced(s.client.clone(), "default");
     let config_secret = secret_api.get(&status.config_map_name).await.unwrap();
     let config = config_secret

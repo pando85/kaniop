@@ -8,8 +8,8 @@ use k8s_openapi::api::apps::v1::StatefulSetPersistentVolumeClaimRetentionPolicy;
 use k8s_openapi::api::core::v1::{
     Affinity, Container, EmptyDirVolumeSource, EnvVar, EphemeralVolumeSource, HostAlias,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PodDNSConfig, PodSecurityContext,
-    ResourceRequirements, SecretKeySelector, Toleration, TopologySpreadConstraint, Volume,
-    VolumeMount,
+    ResourceRequirements, SecretKeySelector, SecurityContext, Toleration, TopologySpreadConstraint,
+    Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::api::ObjectMeta;
@@ -497,6 +497,13 @@ pub struct MailSenderSpec {
     /// Defaults to `kanidm/tools:<version>` matching the Kanidm server image version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+
+    /// Optional container-level security context for the mail sender.
+    /// Unspecified fields retain the restricted Pod Security defaults or inherit
+    /// the pod-level settings from spec.securityContext where applicable.
+    /// Explicit values override the defaults. This does not modify the Kanidm server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_context: Option<SecurityContext>,
 
     /// Optional resource requirements for the mail sender deployment.
     #[serde(skip_serializing_if = "Option::is_none")]

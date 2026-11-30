@@ -943,6 +943,14 @@ spec:
   #   # Optional custom image for the mail sender deployment.
   #   # Defaults to `kanidm/tools:<version>` matching the Kanidm server image version.
   #   image: kanidm/tools:latest
+  #   # Optional container-level security context for the mail sender.
+  #   # Unspecified fields retain the restricted Pod Security defaults or inherit
+  #   # the pod-level settings from spec.securityContext where applicable.
+  #   # Explicit values override the defaults. This does not modify the Kanidm server.
+  #   securityContext:
+  #     # Whether this container has a read-only root filesystem. Default is false. Note that this field cannot be set
+  #     # when spec.os.name is windows.
+  #     readOnlyRootFilesystem: true
   #   # Optional resource requirements for the mail sender deployment.
   #   resources:
   #     # Limits describes the maximum amount of compute resources allowed. More info:
