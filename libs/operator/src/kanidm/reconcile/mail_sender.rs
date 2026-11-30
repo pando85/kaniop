@@ -20,7 +20,8 @@ use std::sync::Arc;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
 use k8s_openapi::api::core::v1::{
     ConfigMap, ConfigMapVolumeSource, Container, EnvVar, KeyToPath, PodSecurityContext, PodSpec,
-    PodTemplateSpec, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
+    PodTemplateSpec, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume,
+    VolumeMount,
 };
 use kanidm_client::{ClientError, KanidmClient};
 use kanidm_proto::internal::OperationError;
@@ -706,11 +707,16 @@ fn mail_sender_security_context(kanidm: &Kanidm, spec: &MailSenderSpec) -> Secur
     if pod.and_then(|context| context.run_as_non_root).is_none() {
         security.run_as_non_root.get_or_insert(true);
     }
-    if pod.and_then(|context| context.seccomp_profile.as_ref()).is_none() {
-        security.seccomp_profile.get_or_insert_with(|| SeccompProfile {
-            type_: "RuntimeDefault".to_string(),
-            ..Default::default()
-        });
+    if pod
+        .and_then(|context| context.seccomp_profile.as_ref())
+        .is_none()
+    {
+        security
+            .seccomp_profile
+            .get_or_insert_with(|| SeccompProfile {
+                type_: "RuntimeDefault".to_string(),
+                ..Default::default()
+            });
     }
     security
 }
