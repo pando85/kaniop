@@ -288,8 +288,9 @@ impl StatefulSetExt for Kanidm {
         tls_secret_hash: Option<&str>,
         backup_config: Option<&BackupConfig>,
     ) -> Result<StatefulSet> {
-        let pod_labels = self.generate_pod_labels(replica_group);
-        let labels = self.generate_sts_labels(&pod_labels);
+        let selector_labels = self.generate_selector_labels(replica_group);
+        let pod_labels = self.generate_pod_labels(replica_group, &selector_labels);
+        let labels = self.generate_sts_labels(replica_group, &selector_labels);
         let env = self.generate_env_vars(replica_group);
         let mut init_containers = self.generate_init_containers(replica_group, backup_config)?;
         let ports = self.generate_container_ports();
@@ -345,7 +346,7 @@ impl StatefulSetExt for Kanidm {
                 replicas: Some(replica_group.replicas),
                 selector: LabelSelector {
                     match_expressions: None,
-                    match_labels: Some(pod_labels.clone()),
+                    match_labels: Some(selector_labels),
                 },
                 template: PodTemplateSpec {
                     metadata: Some(ObjectMeta {
@@ -393,7 +394,8 @@ impl Kanidm {
         self.is_replication_enabled() || backup_config.is_some()
     }
 
-    fn generate_pod_labels(&self, replica_group: &ReplicaGroup) -> BTreeMap<String, String> {
+    // Keep the existing immutable selector independent of user-defined metadata.
+    fn generate_selector_labels(&self, replica_group: &ReplicaGroup) -> BTreeMap<String, String> {
         self.generate_resource_labels()
             .into_iter()
             .chain(std::iter::once((
@@ -401,6 +403,19 @@ impl Kanidm {
                 replica_group.name.clone(),
             )))
             .collect()
+    }
+
+    fn generate_pod_labels(
+        &self,
+        replica_group: &ReplicaGroup,
+        selector_labels: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut labels = self.spec.pod_labels.clone().unwrap_or_default();
+        if let Some(group_labels) = &replica_group.pod_labels {
+            labels.extend(group_labels.clone());
+        }
+        labels.extend(selector_labels.clone());
+        labels
     }
 
     /// Merge top-level, replica-group, and operator-managed pod annotations.
@@ -426,9 +441,15 @@ impl Kanidm {
 
     fn generate_sts_labels(
         &self,
-        pod_labels: &BTreeMap<String, String>,
+        replica_group: &ReplicaGroup,
+        selector_labels: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        pod_labels.clone()
+        let mut labels = self.spec.stateful_set_labels.clone().unwrap_or_default();
+        if let Some(group_labels) = &replica_group.stateful_set_labels {
+            labels.extend(group_labels.clone());
+        }
+        labels.extend(selector_labels.clone());
+        labels
     }
 
     fn generate_env_vars(&self, replica_group: &ReplicaGroup) -> Vec<EnvVar> {
@@ -1094,6 +1115,85 @@ mod tests {
             ..Default::default()
         };
         (kanidm, replica_group)
+    }
+
+    #[test]
+    fn custom_workload_labels_preserve_selectors_and_operator_labels() {
+        let (mut kanidm, mut replica_group) = create_kanidm_with_replica_group();
+        let original = kanidm
+            .create_statefulset(&replica_group, None, None)
+            .unwrap();
+        let selector = original.spec.as_ref().unwrap().selector.clone();
+        let reserved = selector.match_labels.as_ref().unwrap();
+        let mut global = BTreeMap::from([
+            ("example.com/global".to_string(), "global".to_string()),
+            ("example.com/shared".to_string(), "global".to_string()),
+        ]);
+        let mut group = BTreeMap::from([
+            ("example.com/group".to_string(), "group".to_string()),
+            ("example.com/shared".to_string(), "group".to_string()),
+        ]);
+        for key in reserved.keys() {
+            global.insert(key.clone(), "invalid-global".to_string());
+            group.insert(key.clone(), "invalid-group".to_string());
+        }
+        kanidm.spec.pod_labels = Some(global.clone());
+        kanidm.spec.stateful_set_labels = Some(global);
+        replica_group.pod_labels = Some(group.clone());
+        group.insert("example.com/sts-only".to_string(), "yes".to_string());
+        replica_group.stateful_set_labels = Some(group);
+        replica_group
+            .pod_labels
+            .as_mut()
+            .unwrap()
+            .insert("example.com/pod-only".to_string(), "yes".to_string());
+
+        let desired = kanidm
+            .create_statefulset(&replica_group, None, None)
+            .unwrap();
+        let spec = desired.spec.as_ref().unwrap();
+        let pod_labels = spec
+            .template
+            .metadata
+            .as_ref()
+            .unwrap()
+            .labels
+            .as_ref()
+            .unwrap();
+        let sts_labels = desired.metadata.labels.as_ref().unwrap();
+        assert_eq!(spec.selector, selector);
+        for labels in [pod_labels, sts_labels] {
+            for (key, value) in reserved {
+                assert_eq!(labels.get(key), Some(value));
+            }
+            assert_eq!(labels["example.com/global"], "global");
+            assert_eq!(labels["example.com/group"], "group");
+            assert_eq!(labels["example.com/shared"], "group");
+        }
+        assert!(!pod_labels.contains_key("example.com/sts-only"));
+        assert!(!sts_labels.contains_key("example.com/pod-only"));
+        assert_eq!(pod_labels["example.com/pod-only"], "yes");
+        assert_eq!(sts_labels["example.com/sts-only"], "yes");
+        assert_eq!(
+            classify_statefulset_change(&original, &desired),
+            StatefulSetApplyStrategy::Apply
+        );
+        assert_eq!(
+            classify_statefulset_change(&desired, &original),
+            StatefulSetApplyStrategy::Apply
+        );
+
+        replica_group.pod_labels = Some(BTreeMap::new());
+        replica_group.stateful_set_labels = None;
+        let inherited = kanidm
+            .create_statefulset(&replica_group, None, None)
+            .unwrap();
+        let inherited_pod_labels = inherited.spec.unwrap().template.metadata.unwrap().labels.unwrap();
+        assert_eq!(inherited_pod_labels["example.com/shared"], "global");
+        assert_eq!(
+            inherited.metadata.labels.unwrap()["example.com/shared"],
+            "global"
+        );
     }
 
     #[test]
