@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.26.0](https://github.com/pando85/kaniop/tree/v0.26.0) - 2026-11-30
+
+### Added
+
+- kanidm: Support pod priority classes ([45b9cda](https://github.com/pando85/kaniop/commit/45b9cda31df946566900e09176cdd8c73f048d9a))
+- Support custom Kanidm pod and StatefulSet labels ([130dd08](https://github.com/pando85/kaniop/commit/130dd08a534ccb3caac7a2830298620f0ef405bf))
+
+### Fixed
+
+- backup: Extract backup_id relative to scanned manifests prefix ([9fb9ebe](https://github.com/pando85/kaniop/commit/9fb9ebe3ee3a178057f83cd75f84ddd2a6bff35b))
+- mail-sender: Support restricted Pod Security and container overrides ([d00c1bd](https://github.com/pando85/kaniop/commit/d00c1bde1f6119c02d503aec4392c7e75ec51338))
+- mail-sender: Report rollout failures and verify security context reconciliation ([05b3507](https://github.com/pando85/kaniop/commit/05b35075bacea58a375f8dfdbefb8af928e082be))
+
 ## [v0.25.2](https://github.com/pando85/kaniop/tree/v0.25.2) - 2026-11-28
 
 ### Fixed
