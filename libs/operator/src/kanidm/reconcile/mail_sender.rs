@@ -149,10 +149,7 @@ pub async fn reconcile_mail_sender(
             .await
             .map_err(|e| Error::kube_error("get", "deployment", &namespace, &deployment_name, e))?;
 
-        let ready = deployment_status
-            .status
-            .as_ref()
-            .is_some_and(|s| s.ready_replicas.unwrap_or(0) >= 1);
+        let (ready, reason, message) = mail_sender_deployment_readiness(&deployment_status);
 
         Ok((
             Some(MailSenderStatus {
@@ -162,6 +159,8 @@ pub async fn reconcile_mail_sender(
                 config_map_name: config_secret_name,
                 token_id: Some(token_id),
                 ready,
+                reason: Some(reason),
+                message: Some(message),
             }),
             changed,
         ))
@@ -173,6 +172,58 @@ pub async fn reconcile_mail_sender(
         let cleanup_changed = cleanup_mail_sender_resources(kanidm, &ctx).await?;
         Ok((None, cleanup_changed))
     }
+}
+
+/// Report the current rollout rather than a ready replica from an older generation.
+fn mail_sender_deployment_readiness(deployment: &Deployment) -> (bool, String, String) {
+    let progressing = || {
+        (
+            false,
+            "Progressing".to_string(),
+            "Waiting for the mail sender deployment rollout".to_string(),
+        )
+    };
+    let Some(status) = deployment.status.as_ref() else {
+        return progressing();
+    };
+    if status.observed_generation.unwrap_or(0) < deployment.metadata.generation.unwrap_or(0) {
+        return progressing();
+    }
+
+    let conditions = status.conditions.as_deref().unwrap_or_default();
+    let failure = conditions
+        .iter()
+        .find(|c| c.type_ == "ReplicaFailure" && c.status == "True")
+        .or_else(|| {
+            conditions
+                .iter()
+                .find(|c| c.type_ == "Progressing" && c.status == "False")
+        });
+    if let Some(condition) = failure {
+        return (
+            false,
+            condition
+                .reason
+                .clone()
+                .unwrap_or_else(|| condition.type_.clone()),
+            condition
+                .message
+                .clone()
+                .unwrap_or_else(|| "Mail sender deployment failed".to_string()),
+        );
+    }
+
+    if status.ready_replicas.unwrap_or(0) == 1
+        && status.updated_replicas.unwrap_or(0) == 1
+        && status.replicas.unwrap_or(0) == 1
+    {
+        return (
+            true,
+            "Ready".to_string(),
+            "Mail sender deployment is ready".to_string(),
+        );
+    }
+    progressing()
 }
 
 async fn ensure_mail_sender_service_account(
@@ -1234,6 +1285,53 @@ mod tests {
         )
         .unwrap();
         serde_json::to_value(deployment.spec.unwrap().template.spec.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mail_sender_readiness_reports_failure_and_recovery() {
+        let mut deployment: Deployment = serde_json::from_value(json!({
+            "metadata": {"generation": 2},
+            "status": {
+                "observedGeneration": 1,
+                "replicas": 1,
+                "readyReplicas": 1,
+                "updatedReplicas": 1
+            }
+        }))
+        .unwrap();
+        let (ready, reason, _) = mail_sender_deployment_readiness(&deployment);
+        assert!(!ready);
+        assert_eq!(reason, "Progressing");
+
+        deployment.status = Some(
+            serde_json::from_value(json!({
+                "observedGeneration": 2,
+                "conditions": [{
+                    "type": "ReplicaFailure",
+                    "status": "True",
+                    "reason": "FailedCreate",
+                    "message": "pod rejected by Pod Security Admission"
+                }]
+            }))
+            .unwrap(),
+        );
+        let (ready, reason, message) = mail_sender_deployment_readiness(&deployment);
+        assert!(!ready);
+        assert_eq!(reason, "FailedCreate");
+        assert!(message.contains("Pod Security Admission"));
+
+        deployment.status = Some(
+            serde_json::from_value(json!({
+                "observedGeneration": 2,
+                "replicas": 1,
+                "readyReplicas": 1,
+                "updatedReplicas": 1
+            }))
+            .unwrap(),
+        );
+        let (ready, reason, _) = mail_sender_deployment_readiness(&deployment);
+        assert!(ready);
+        assert_eq!(reason, "Ready");
     }
 
     #[test]
