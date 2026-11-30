@@ -160,8 +160,13 @@ spec:
       readOnlyRootFilesystem: true
 ```
 
-A read-only root filesystem is opt-in; verify that your tools image supports it.
-The pod must also have a non-root identity compatible with the selected image.
+A read-only root filesystem remains opt-in; verify that your tools image supports
+it. The pod must also have a non-root identity compatible with the selected image.
+
+Inspect `status.mailSender.ready`, `status.mailSender.reason` and
+`status.mailSender.message` for rollout progress and Deployment controller
+failures, including Pod Security Admission rejections. A ready Deployment does
+not by itself verify SMTP connectivity or delivery.
 
 To suppress routine empty-queue INFO messages, set the optional
 `spec.mailSender.logLevel` field to `warn`:
