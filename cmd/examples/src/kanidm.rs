@@ -343,6 +343,10 @@ pub fn example() -> Kanidm {
                 queue_poll_interval_seconds: Some(5),
                 connect_timeout_seconds: Some(15),
                 image: Some("kanidm/tools:latest".to_string()),
+                security_context: Some(SecurityContext {
+                    read_only_root_filesystem: Some(true),
+                    ..Default::default()
+                }),
                 resources: Some(ResourceRequirements {
                     requests: Some(BTreeMap::from([
                         ("cpu".to_string(), Quantity("10m".to_string())),
