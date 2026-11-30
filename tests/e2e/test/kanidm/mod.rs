@@ -1822,15 +1822,11 @@ e2e_test!(kanidm_workload_labels, {
         )
         .await
         .unwrap();
-    wait_for(
-        pod_api.clone(),
-        &pod_name,
-        |obj: Option<&Pod>| {
-            obj.is_some_and(|pod| {
-                pod.labels().get("example.com/global").map(String::as_str) == Some("updated")
-            })
-        },
-    )
+    wait_for(pod_api.clone(), &pod_name, |obj: Option<&Pod>| {
+        obj.is_some_and(|pod| {
+            pod.labels().get("example.com/global").map(String::as_str) == Some("updated")
+        })
+    })
     .await;
     let updated = s.statefulset_api.get(&sts_name).await.unwrap();
     assert_eq!(updated.metadata.uid, uid);

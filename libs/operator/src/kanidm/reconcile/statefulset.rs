@@ -1188,7 +1188,14 @@ mod tests {
         let inherited = kanidm
             .create_statefulset(&replica_group, None, None)
             .unwrap();
-        let inherited_pod_labels = inherited.spec.unwrap().template.metadata.unwrap().labels.unwrap();
+        let inherited_pod_labels = inherited
+            .spec
+            .unwrap()
+            .template
+            .metadata
+            .unwrap()
+            .labels
+            .unwrap();
         assert_eq!(inherited_pod_labels["example.com/shared"], "global");
         assert_eq!(
             inherited.metadata.labels.unwrap()["example.com/shared"],
