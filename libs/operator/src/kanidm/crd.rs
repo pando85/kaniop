@@ -1161,6 +1161,14 @@ pub struct MailSenderStatus {
 
     /// Whether the mail sender deployment is ready.
     pub ready: bool,
+
+    /// Machine-readable reason for the current deployment readiness state.
+    #[serde(default)]
+    pub reason: Option<String>,
+
+    /// Human-readable diagnostic from the deployment controller, when available.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
