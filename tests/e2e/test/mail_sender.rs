@@ -221,14 +221,13 @@ e2e_test!(mail_sender_create, {
 
     // Submit the real generated pod spec to restricted Pod Security Admission
     // without changing the shared namespace or starting a second mail sender.
-    let namespace = "mail-sender-restricted-pss";
     let namespaces = Api::<Namespace>::all(s.client.clone());
-    namespaces
+    let namespace = namespaces
         .create(
             &PostParams::default(),
             &Namespace {
                 metadata: ObjectMeta {
-                    name: Some(namespace.to_string()),
+                    generate_name: Some("mail-sender-restricted-pss-".to_string()),
                     labels: Some(BTreeMap::from([(
                         "pod-security.kubernetes.io/enforce".to_string(),
                         "restricted".to_string(),
@@ -239,8 +238,9 @@ e2e_test!(mail_sender_create, {
             },
         )
         .await
-        .unwrap();
-    let pods = Api::<Pod>::namespaced(s.client.clone(), namespace);
+        .unwrap()
+        .name_any();
+    let pods = Api::<Pod>::namespaced(s.client.clone(), &namespace);
     let admission = pods
         .create(
             &PostParams {
@@ -258,7 +258,7 @@ e2e_test!(mail_sender_create, {
         )
         .await;
     namespaces
-        .delete(namespace, &DeleteParams::default())
+        .delete(&namespace, &DeleteParams::default())
         .await
         .unwrap();
     admission.expect("generated mail sender must pass restricted Pod Security Admission");
@@ -476,6 +476,74 @@ e2e_test!(mail_sender_without_smtp_auth, {
     assert!(config.contains("mail_relay = \"smtp://smtp-relay.example.com:587\""));
     assert!(!config.contains("mail_username ="));
     assert!(!config.contains("mail_password ="));
+
+    // Exercise a live rollout with the actual tools image and a read-only root.
+    // Removing the override must restore defaults without rotating credentials.
+    let deployment_api = Api::<Deployment>::namespaced(s.client.clone(), "default");
+    let deployment_name = status.deployment_name.clone();
+    let mut generation = deployment_api
+        .get(&deployment_name)
+        .await
+        .unwrap()
+        .metadata
+        .generation
+        .unwrap();
+    for read_only in [true, false] {
+        let security_context = if read_only {
+            json!({"readOnlyRootFilesystem": true})
+        } else {
+            serde_json::Value::Null
+        };
+        kanidm_api
+            .patch(
+                name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({
+                    "spec": {"mailSender": {"securityContext": security_context}}
+                })),
+            )
+            .await
+            .unwrap();
+
+        generation = poll_until("mail sender security context rollout", || {
+            let deployment_api = deployment_api.clone();
+            let deployment_name = deployment_name.clone();
+            async move {
+                let deployment = deployment_api.get(&deployment_name).await.ok()?;
+                let current_generation = deployment.metadata.generation?;
+                let rolled_out = deployment.status.as_ref().is_some_and(|status| {
+                    status.observed_generation.unwrap_or(0) >= current_generation
+                        && status.updated_replicas == Some(1)
+                        && status.ready_replicas == Some(1)
+                        && status.replicas == Some(1)
+                });
+                let pod = deployment.spec?.template.spec?;
+                let security = pod.containers.first()?.security_context.as_ref()?;
+                (current_generation > generation
+                    && rolled_out
+                    && security.read_only_root_filesystem == read_only.then_some(true)
+                    && security.run_as_group == read_only.then_some(65534)
+                    && security.allow_privilege_escalation == Some(false)
+                    && security.capabilities.as_ref()?.drop.as_deref()
+                        == Some(&["ALL".to_string()][..]))
+                .then_some(current_generation)
+            }
+        })
+        .await;
+
+        poll_until("mail sender ready status after security context rollout", || async {
+            let kanidm = kanidm_api.get(name).await.ok()?;
+            let current = get_mail_sender_status(&kanidm)?;
+            (current.ready && current.reason.as_deref() == Some("Ready")).then_some(())
+        })
+        .await;
+        assert_eq!(
+            get_mail_sender_status(&kanidm_api.get(name).await.unwrap())
+                .unwrap()
+                .token_id,
+            status.token_id
+        );
+    }
 
     // The cleanup helper tolerates the absence of a credentials Secret.
     cleanup_mail_sender(
