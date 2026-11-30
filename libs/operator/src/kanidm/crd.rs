@@ -335,6 +335,20 @@ pub struct KanidmSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_annotations: Option<BTreeMap<String, String>>,
 
+    /// Labels to add to the Pod templates created for all replica groups.
+    ///
+    /// Per-replica-group `podLabels` override entries with the same key.
+    /// Operator-managed labels take precedence. Custom labels are not part of StatefulSet selectors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_labels: Option<BTreeMap<String, String>>,
+
+    /// Labels to add to the StatefulSets created for all replica groups.
+    ///
+    /// Per-replica-group `statefulSetLabels` override entries with the same key.
+    /// Operator-managed labels take precedence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stateful_set_labels: Option<BTreeMap<String, String>>,
+
     /// Use the host's network namespace if true.
     ///
     /// Make sure to understand the security implications if you want to enable it
@@ -608,6 +622,20 @@ pub struct ReplicaGroup {
     /// More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_annotations: Option<BTreeMap<String, String>>,
+
+    /// Labels to add to the Pod template of the StatefulSet created for this replica group.
+    ///
+    /// These override top-level `podLabels` entries with the same key.
+    /// Operator-managed labels take precedence. Custom labels are not part of StatefulSet selectors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_labels: Option<BTreeMap<String, String>>,
+
+    /// Labels to add to the StatefulSet created for this replica group.
+    ///
+    /// These override top-level `statefulSetLabels` entries with the same key.
+    /// Operator-managed labels take precedence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stateful_set_labels: Option<BTreeMap<String, String>>,
 
     /// Defines the resources requests and limits of the kanidm' container.
     #[serde(skip_serializing_if = "Option::is_none")]
