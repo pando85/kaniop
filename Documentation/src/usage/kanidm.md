@@ -69,6 +69,34 @@ spec:
 The operator-managed `kanidm.kaniop.rs/tls-secret-hash` annotation always takes
 precedence over user-provided values.
 
+## Pod and StatefulSet Labels
+
+Set `spec.podLabels` to label Pod templates for NetworkPolicies or monitoring.
+Set `spec.statefulSetLabels` to label the StatefulSet objects themselves.
+The two maps are independent.
+
+```yaml
+spec:
+  podLabels:
+    example.com/network-policy: identity
+  statefulSetLabels:
+    example.com/team: platform
+  replicaGroups:
+    - name: default
+      replicas: 1
+      podLabels:
+        example.com/network-policy: internal
+      statefulSetLabels:
+        example.com/workload: identity
+```
+
+Per-replica-group entries override top-level entries with the same key.
+An empty or omitted group map inherits the top-level labels.
+Operator-managed labels always take precedence. Custom labels are never
+added to the immutable StatefulSet selector. Changing Pod labels can
+trigger a normal rolling update, not StatefulSet recreation.
+StatefulSet-only labels do not change the Pod template.
+
 ## Pod Priority
 
 Use `spec.priorityClassName` to assign a Kubernetes PriorityClass to all Kanidm

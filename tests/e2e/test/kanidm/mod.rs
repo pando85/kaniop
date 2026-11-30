@@ -1770,6 +1770,69 @@ e2e_test!(kanidm_pod_annotations, {
     );
 });
 
+e2e_test!(kanidm_workload_labels, {
+    let name = "test-workload-labels";
+    let s = setup(
+        name,
+        Some(json!({
+            "podLabels": {
+                "example.com/global": "global",
+                "example.com/shared": "global",
+                "app.kubernetes.io/instance": "not-the-instance"
+            },
+            "statefulSetLabels": {"example.com/sts-only": "global"},
+            "replicaGroups": [{
+                "name": DEFAULT_REPLICA_GROUP_NAME,
+                "replicas": 1,
+                "podLabels": {"example.com/shared": "group"},
+                "statefulSetLabels": {"example.com/sts-only": "group"}
+            }]
+        })),
+    )
+    .await;
+
+    let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
+    let sts = s.statefulset_api.get(&sts_name).await.unwrap();
+    let uid = sts.metadata.uid.clone();
+    let selector = sts.spec.as_ref().unwrap().selector.clone();
+    let pod_api = Api::<Pod>::namespaced(s.client.clone(), "default");
+    let pod_name = format!("{sts_name}-0");
+    let pod = pod_api.get(&pod_name).await.unwrap();
+    assert_eq!(pod.labels()["example.com/global"], "global");
+    assert_eq!(pod.labels()["example.com/shared"], "group");
+    assert_eq!(pod.labels()["app.kubernetes.io/instance"], name);
+    assert!(!pod.labels().contains_key("example.com/sts-only"));
+    assert_eq!(sts.labels()["example.com/sts-only"], "group");
+    assert!(!sts.labels().contains_key("example.com/global"));
+    assert!(
+        !selector
+            .match_labels
+            .as_ref()
+            .unwrap()
+            .contains_key("example.com/shared")
+    );
+
+    s.kanidm_api
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "spec": {"podLabels": {"example.com/global": "updated"}}
+            })),
+        )
+        .await
+        .unwrap();
+    wait_for(pod_api.clone(), &pod_name, |obj: Option<&Pod>| {
+        obj.is_some_and(|pod| {
+            pod.labels().get("example.com/global").map(String::as_str) == Some("updated")
+        })
+    })
+    .await;
+    let updated = s.statefulset_api.get(&sts_name).await.unwrap();
+    assert_eq!(updated.metadata.uid, uid);
+    assert_eq!(updated.spec.unwrap().selector, selector);
+});
+
 e2e_test!(kanidm_delete_statefulset, {
     let name = "test-delete-statefulset";
     let s = setup(name, None).await;
