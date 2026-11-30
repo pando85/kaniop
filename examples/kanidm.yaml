@@ -106,6 +106,18 @@ spec:
     # podAnnotations:
     #   backup.velero.io/backup-volumes: kanidm-data,kanidm-config
     #   example.com/replica-group: default
+    # # Labels to add to the Pod template of the StatefulSet created for this replica group.
+    # #
+    # # These override top-level `podLabels` entries with the same key.
+    # # Operator-managed labels take precedence. Custom labels are not part of StatefulSet selectors.
+    # podLabels:
+    #   example.com/replica-group: default
+    # # Labels to add to the StatefulSet created for this replica group.
+    # #
+    # # These override top-level `statefulSetLabels` entries with the same key.
+    # # Operator-managed labels take precedence.
+    # statefulSetLabels:
+    #   example.com/workload: identity
     # # Defines the resources requests and limits of the kanidm' container.
     # resources:
     #   # Limits describes the maximum amount of compute resources allowed. More info:
@@ -784,6 +796,20 @@ spec:
   # podAnnotations:
   #   backup.velero.io/backup-volumes: kanidm-data
   #   example.com/global: global-value
+
+  # # Labels to add to the Pod templates created for all replica groups.
+  # #
+  # # Per-replica-group `podLabels` override entries with the same key.
+  # # Operator-managed labels take precedence. Custom labels are not part of StatefulSet selectors.
+  # podLabels:
+  #   example.com/network-policy: identity
+
+  # # Labels to add to the StatefulSets created for all replica groups.
+  # #
+  # # Per-replica-group `statefulSetLabels` override entries with the same key.
+  # # Operator-managed labels take precedence.
+  # statefulSetLabels:
+  #   example.com/team: platform
 
   # # Use the host's network namespace if true.
   # #
