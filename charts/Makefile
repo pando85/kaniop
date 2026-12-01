@@ -19,14 +19,13 @@ dependencies:
 	fi
 # Helm 4 requires --verify=false for Git-based plugins; Helm 3 does not support it.
 # Feature-detect the option to work with either Helm major version.
-# Pin to v1.2.1 as v1.3.0 has checksum validation issues.
 	@if ! $(HELM_PATH) plugin list | grep -q 'unittest' >/dev/null 2>&1; then \
 		echo "$(HELM_PATH) unittests not found. Installing..."; \
 		VERIFY_FLAG=""; \
 		if $(HELM_PATH) plugin install --help 2>&1 | grep -q -- '--verify'; then \
 			VERIFY_FLAG="--verify=false"; \
 		fi; \
-		$(HELM_PATH) plugin install https://github.com/helm-unittest/helm-unittest.git --version 1.2.1 $$VERIFY_FLAG; \
+		$(HELM_PATH) plugin install https://github.com/helm-unittest/helm-unittest.git $$VERIFY_FLAG; \
 	else \
 		echo "$(HELM_PATH) unittests is already installed."; \
 	fi
