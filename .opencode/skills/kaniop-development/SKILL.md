@@ -205,6 +205,10 @@ When iterating on code changes with e2e tests:
 - `"already exists"` errors → Run `make clean-e2e` to remove leftover resources
 - `"admission webhook denied"` with duplicate message → Previous test didn't clean up; delete the specific resource
 - Tests pass individually but fail in batch → Resource name collision; ensure test names are unique
+- `kind create cluster` → `failed to bind host port for 0.0.0.0:443/...: address already in use` →
+  the runner still holds the ingress host ports (teardown race of a previous run, or a leaked
+  `docker-proxy`). `make e2e` runs `tests/e2e/scripts/wait-host-ports-free.sh` before each attempt
+  to reclaim orphaned listeners and wait for the ports; the script names the holder if it stays busy.
 
 ## Development Practices
 
@@ -339,4 +343,6 @@ Handle these scenarios gracefully:
 - `E2E_WAIT_TIMEOUT_SECONDS`: Timeout for e2e wait conditions (default: `180`)
 - `E2E_EVENT_TIMEOUT_SECONDS`: Timeout for waiting on Kubernetes events (default: `10`)
 - `E2E_EVENT_POLL_INTERVAL_MILLISECONDS`: Poll interval for event checks (default: `1000`)
+- `E2E_HOST_PORTS`: Host ports the kind ingress is published on, reclaimed before `kind create cluster` (default: `80 443`)
+- `E2E_PORT_WAIT_TIMEOUT_SECONDS`: How long `tests/e2e/scripts/wait-host-ports-free.sh` waits for those ports (default: `60`)
 - `KANIDM_DEV_YOLO=1`: Required for unit, integration, and e2e tests to prevent Kanidm client silent exit with dev profiles
