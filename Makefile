@@ -6,6 +6,11 @@ PROJECT_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head
 KIND_IMAGE_TAG ?= v1.34.3
 KIND_CLUSTER_NAME = chart-testing
 KUBE_CONTEXT := kind-$(KIND_CLUSTER_NAME)
+# Host ports .github/kind-cluster.yaml publishes the ingress on; the e2e clients
+# reach Kanidm as https://<name>.localhost, so they must be the well-known ones.
+E2E_HOST_PORTS ?= 80 443
+E2E_KIND_ATTEMPTS ?= 5
+E2E_KIND_RETRY_DELAY_SECONDS ?= 15
 KANIOP_NAMESPACE := kaniop
 export CARGO_TARGET_DIR ?= target-$(CARGO_TARGET)
 CARGO_TARGET ?= x86_64-unknown-linux-gnu
@@ -352,15 +357,16 @@ e2e:	## prepare e2e tests environment
 		exit 0; \
 	fi; \
 	ATTEMPT=1; \
-	until kind create cluster --name $(KIND_CLUSTER_NAME) --image kindest/node:$(KIND_IMAGE_TAG) --config .github/kind-cluster.yaml; do \
-		echo "kind cluster creation failed (attempt $$ATTEMPT of 3)"; \
+	until tests/e2e/scripts/wait-host-ports-free.sh $(E2E_HOST_PORTS) && \
+		kind create cluster --name $(KIND_CLUSTER_NAME) --image kindest/node:$(KIND_IMAGE_TAG) --config .github/kind-cluster.yaml; do \
+		echo "kind cluster creation failed (attempt $$ATTEMPT of $(E2E_KIND_ATTEMPTS))"; \
 		kind delete cluster --name $(KIND_CLUSTER_NAME) >/dev/null 2>&1 || true; \
-		if [ $$ATTEMPT -eq 3 ]; then \
-			echo "kind cluster did not come up after 3 attempts"; \
+		if [ $$ATTEMPT -eq $(E2E_KIND_ATTEMPTS) ]; then \
+			echo "kind cluster did not come up after $(E2E_KIND_ATTEMPTS) attempts"; \
 			exit 1; \
 		fi; \
-		echo "retrying in 10 seconds..."; \
-		sleep 10; \
+		echo "retrying in $(E2E_KIND_RETRY_DELAY_SECONDS) seconds..."; \
+		sleep $(E2E_KIND_RETRY_DELAY_SECONDS); \
 		ATTEMPT=$$((ATTEMPT + 1)); \
 	done; \
 	kind load --name $(KIND_CLUSTER_NAME) docker-image $(DOCKER_IMAGE); \
