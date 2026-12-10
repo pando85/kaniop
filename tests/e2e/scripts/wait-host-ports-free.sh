@@ -3,7 +3,7 @@
 #
 # The e2e harness reaches Kanidm from the host as https://<name>.localhost, so
 # the control-plane container must own the well-known host ports 80 and 443
-# (.github/kind-cluster.yaml). The kind port are bound to 127.0.0.1 only, so
+# (.github/kind-cluster.yaml). The kind ports are bound to 127.0.0.1 only, so
 # only listeners on 127.0.0.1 or 0.0.0.0 are real conflicts; listeners on other
 # loopback addresses (e.g. 127.0.0.2, used by runner outbound-proxy) are
 # ignored. On CI runners those ports can still be held when the cluster is
@@ -49,12 +49,15 @@ listeners() {
     fi
     # Drop the column header, then keep only lines whose local address (4th
     # field) is 127.0.0.1:<port>, 0.0.0.0:<port>, *:<port>, or [::]:<port>.
-    # These are the only addresses that conflict with a 127.0.0.1 bind.
+    # These are the only addresses that conflict with a 127.0.0.1 bind. The port
+    # is split off at the last colon so bracketed IPv6 addresses, which contain
+    # colons themselves, keep their address intact.
     printf '%s\n' "$output" | tail -n +2 | awk -v p="$port" '{
-        split($4, a, ":");
-        addr = a[1];
-        lport = a[length(a)];
-        if (lport == p && (addr == "127.0.0.1" || addr == "0.0.0.0" || addr == "*" || addr == "[::]"))
+        local = $4;
+        n = match(local, /:[0-9]+$/);
+        if (n == 0) next;
+        addr = substr(local, 1, n - 1);
+        if (substr(local, n + 1) == p && (addr == "127.0.0.1" || addr == "0.0.0.0" || addr == "*" || addr == "[::]"))
             print $0
     }'
 }
