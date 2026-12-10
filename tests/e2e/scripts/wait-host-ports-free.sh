@@ -3,13 +3,16 @@
 #
 # The e2e harness reaches Kanidm from the host as https://<name>.localhost, so
 # the control-plane container must own the well-known host ports 80 and 443
-# (.github/kind-cluster.yaml). On CI runners those ports can be held when the
-# cluster is created: a container of a previous run is still being torn down, or
-# dockerd leaked a docker-proxy that keeps binding the port after its container
-# is gone. kind then fails with
-# "failed to bind host port for 0.0.0.0:443/...: address already in use" and the
-# whole shard dies before a single test runs; the retries in the Makefile do not
-# help on their own, because the binding outlives the gap between them.
+# (.github/kind-cluster.yaml). The kind port are bound to 127.0.0.1 only, so
+# only listeners on 127.0.0.1 or 0.0.0.0 are real conflicts; listeners on other
+# loopback addresses (e.g. 127.0.0.2, used by runner outbound-proxy) are
+# ignored. On CI runners those ports can still be held when the cluster is
+# created: a container of a previous run is still being torn down, or dockerd
+# leaked a docker-proxy that keeps binding the port after its container is
+# gone. kind then fails with
+# "failed to bind host port for 127.0.0.1:443/...: address already in use" and
+# the whole shard dies before a single test runs; the retries in the Makefile
+# do not help on their own, because the binding outlives the gap between them.
 #
 # Kill listeners that no container owns anymore, then poll until the ports are
 # released. Whatever still holds a port when the wait runs out is reported with
@@ -31,9 +34,12 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/de
     SUDO="sudo -n"
 fi
 
-# Lists the sockets listening on the given port, one per line, with the owning
-# process when it is visible. Empty output means the port is free. Returns 2 when
-# ss itself fails, which the caller must not read as "free".
+# Lists the sockets listening on the given port that would conflict with a bind
+# to 127.0.0.1:<port>, one per line, with the owning process when visible.
+# Only listeners on 127.0.0.1 or 0.0.0.0 (all interfaces) actually conflict
+# with a 127.0.0.1 bind; listeners on other addresses (e.g. 127.0.0.2) do not.
+# Empty output means the port is free for our use. Returns 2 when ss itself
+# fails, which the caller must not read as "free".
 listeners() {
     local port="$1" output
     if [ -n "$SUDO" ]; then
@@ -41,8 +47,16 @@ listeners() {
     else
         output=$(ss -ltnp "sport = :${port}" 2>/dev/null) || return 2
     fi
-    # Drop the column header.
-    printf '%s\n' "$output" | tail -n +2
+    # Drop the column header, then keep only lines whose local address (4th
+    # field) is 127.0.0.1:<port>, 0.0.0.0:<port>, *:<port>, or [::]:<port>.
+    # These are the only addresses that conflict with a 127.0.0.1 bind.
+    printf '%s\n' "$output" | tail -n +2 | awk -v p="$port" '{
+        split($4, a, ":");
+        addr = a[1];
+        lport = a[length(a)];
+        if (lport == p && (addr == "127.0.0.1" || addr == "0.0.0.0" || addr == "*" || addr == "[::]"))
+            print $0
+    }'
 }
 
 report() {
