@@ -24,6 +24,7 @@ use kube::runtime::watcher;
 use kube::{Api, Client};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::CertificateDer;
 use tokio::signal::unix::{SignalKind, signal};
@@ -54,7 +55,12 @@ fn load_tls_config(cert_path: &PathBuf, key_path: &PathBuf) -> anyhow::Result<Se
     let key = rustls_pemfile::private_key(&mut key_reader)?
         .ok_or_else(|| anyhow::anyhow!("No private key found in key file"))?;
 
-    let mut config = ServerConfig::builder()
+    let provider: Arc<CryptoProvider> = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(default_provider()));
+
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
