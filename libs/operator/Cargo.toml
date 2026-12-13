@@ -61,6 +61,6 @@ openssl = { workspace = true }
 http = { workspace = true }
 hyper = "1"
 tower-test = { workspace = true }
-testcontainers = "0.28"
+testcontainers = "0.29"
 nix = { version = "0.32", features = ["user"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
