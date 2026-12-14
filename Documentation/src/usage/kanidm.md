@@ -158,12 +158,16 @@ spec:
 ```
 
 In this example `site-a` uses the 10Gi `fast` volume, while `site-b` falls back
-to the 1Gi `standard` volume from `spec.storage`. A StatefulSet's
-`volumeClaimTemplates` are immutable: Kubernetes rejects in-place template updates,
-and Kaniop never deletes or recreates a StatefulSet or its PVCs for a storage
-template change, so existing claims keep the storage they were created with. To move
-an existing group to different storage, create a new replica group with the desired
-`storage` and decommission the old one after its data is migrated.
+to the 1Gi `standard` volume from `spec.storage`. The API rejects additions,
+changes, and removals to `spec.storage` after creating the Kanidm resource, and
+likewise to `storage` for any existing replica group. Groups are matched by name,
+so reordering them and editing unrelated fields is allowed.
+
+New replica groups can choose their own storage when they are added. To migrate
+storage, use a new group name and migrate the data before decommissioning the old
+group. Deleting and recreating a group with the same name can reuse retained PVCs
+and is not a supported migration method. When replication is enabled, every
+replica group's effective storage must use a `volumeClaimTemplate`.
 
 Backup and restore operate on the primary replica group, so that group's
 effective storage (its own `storage` when set, otherwise `spec.storage`) must be
