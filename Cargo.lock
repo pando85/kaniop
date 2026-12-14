@@ -3321,9 +3321,9 @@ dependencies = [
 
 [[package]]
 name = "json-patch"
-version = "5.0.0"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa295c8f71b9bad32d060e0e145f96dcba0cc6c6171e129646140d1c96b05617"
+checksum = "dad96577e67e2a81948d409d9ac65e9a89f7f30044397c8bcff58f14fac1607d"
 dependencies = [
  "jsonptr 0.8.2",
  "serde",
@@ -3616,7 +3616,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "jiff 1.1.1",
- "json-patch 5.0.0",
+ "json-patch 6.0.0",
  "k8s-openapi",
  "kanidm_client",
  "kanidm_proto",
@@ -3696,7 +3696,7 @@ dependencies = [
  "hostname",
  "http",
  "hyper-util",
- "json-patch 5.0.0",
+ "json-patch 6.0.0",
  "k8s-openapi",
  "kanidm_client",
  "kanidm_proto",
