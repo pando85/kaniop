@@ -50,6 +50,13 @@ use serde::{Deserialize, Serialize};
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
     derive = "Default"
 )]
+// Check storage at the parent so CEL also sees changes in field presence.
+#[cfg_attr(feature = "schemars", schemars(extend("x-kubernetes-validations" = [
+    {
+        "message": "spec.storage is immutable after creation.",
+        "rule": "has(self.storage) == has(oldSelf.storage) && (!has(self.storage) || self.storage == oldSelf.storage)"
+    }
+])))]
 #[serde(rename_all = "camelCase")]
 pub struct KanidmSpec {
     /// The DNS domain name of the server. This is used in a number of security-critical
@@ -85,9 +92,18 @@ pub struct KanidmSpec {
 
     /// Different group of replicas with specific configuration as role, resources, affinity rules, and more.
     /// Each group will be deployed as a separate StatefulSet.
-    #[schemars(extend("x-kubernetes-validations" = [{"message": "At least one ReplicaGroup is required", "rule": "self.size() > 0"}]))]
-    // max is defined for allowing CEL expression in validation admission policy estimate
-    // expression costs
+    #[schemars(extend("x-kubernetes-validations" = [
+        {
+            "message": "At least one ReplicaGroup is required",
+            "rule": "self.size() > 0"
+        },
+        {
+            "message": "Storage is immutable for existing replica groups.",
+            "rule": "self.all(group, oldSelf.all(oldGroup, group.name != oldGroup.name || (has(group.storage) == has(oldGroup.storage) && (!has(group.storage) || group.storage == oldGroup.storage))))"
+        }
+    ]))]
+    // Bound the list for CEL cost estimation. Compare groups by name without changing
+    // the list's merge semantics.
     #[validate(length(min = 1, max = 100))]
     pub replica_groups: Vec<ReplicaGroup>,
 
@@ -180,20 +196,16 @@ pub struct KanidmSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius_server_namespace_selector: Option<LabelSelector>,
 
-    /// StorageSpec defines the configured storage for a group Kanidm servers.
-    /// If no storage option is specified, then by default an
-    /// [EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) will be used.
+    /// Default storage for replica groups that do not specify their own storage.
+    /// If neither storage field is set, the group uses an
+    /// [EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) volume.
     ///
     /// If multiple storage options are specified, priority will be given as follows:
     ///  1. emptyDir
     ///  2. ephemeral
     ///  3. volumeClaimTemplate
     ///
-    /// Note: Kaniop does not resize PVCs until Kubernetes fix
-    /// [KEP-4650](https://github.com/kubernetes/enhancements/issues/4650).
-    /// Changes to `volumeClaimTemplates` (e.g., PVC resize or StorageClass changes)
-    /// are applied non-destructively; the operator does not delete/recreate the
-    /// StatefulSet for PVC template modifications.
+    /// The API rejects adding, changing, or removing this field after creating the Kanidm resource.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<KanidmStorage>,
 
@@ -589,6 +601,8 @@ fn default_smtp_password_key() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ReplicaGroup {
     /// The name of the replica group.
+    // Bound name comparisons in the replica group storage transition rule.
+    #[validate(length(max = 63))]
     pub name: String,
 
     /// Number of replicas to deploy for a Kanidm replica group.
@@ -673,6 +687,22 @@ pub struct ReplicaGroup {
     /// Defines the pod's topology spread constraints if specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology_spread_constraints: Option<Vec<TopologySpreadConstraint>>,
+
+    /// Storage configuration for this replica group.
+    ///
+    /// When set, this fully overrides `spec.storage` for this group's StatefulSet; the
+    /// two are not merged field by field. When omitted, the group uses `spec.storage`.
+    /// When neither is set, the pods use an
+    /// [EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) volume.
+    ///
+    /// The API rejects adding, changing, or removing this field for an existing group.
+    /// Choose storage when adding a new group. Reusing an old group name can reuse
+    /// retained PVCs and is not a supported migration method.
+    ///
+    /// The backup and restore controllers require the primary replica group's effective
+    /// storage (this override when set, otherwise `spec.storage`) to be PVC-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<KanidmStorage>,
 }
 
 // re-implementation of kanidmd_core::config::ServerRole because it is not Serialize

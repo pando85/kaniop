@@ -2,9 +2,32 @@
 suite: validating admission policies
 templates:
   - templates/validating-admission-policies/kanidm-oauth2.yaml
+  - templates/validating-admission-policies/kanidm.yaml
 tests:
   - it: Allows public clients to explicitly keep PKCE enabled
+    template: templates/validating-admission-policies/kanidm-oauth2.yaml
     asserts:
       - equal:
           path: spec.validations[1].expression
           value: "!has(object.spec.allowInsecureClientDisablePkce) || !object.spec.allowInsecureClientDisablePkce || !object.spec.public"
+  - it: Requires each replicated group to have PVC-backed effective storage
+    template: templates/validating-admission-policies/kanidm.yaml
+    asserts:
+      - contains:
+          path: spec.validations
+          content:
+            expression: |
+              (has(object.metadata.deletionTimestamp) && object.metadata.deletionTimestamp != null) || (
+                object.spec.replicaGroups.size() == 1 && object.spec.replicaGroups[0].replicas == 1 &&
+                (!has(object.spec.externalReplicationNodes) || object.spec.externalReplicationNodes.size() == 0)
+              ) || object.spec.replicaGroups.all(rg,
+                has(rg.storage) && rg.storage != null
+                  ? has(rg.storage.volumeClaimTemplate) && rg.storage.volumeClaimTemplate != null &&
+                    (!has(rg.storage.emptyDir) || rg.storage.emptyDir == null) &&
+                    (!has(rg.storage.ephemeral) || rg.storage.ephemeral == null)
+                  : has(object.spec.storage) && object.spec.storage != null &&
+                    has(object.spec.storage.volumeClaimTemplate) && object.spec.storage.volumeClaimTemplate != null &&
+                    (!has(object.spec.storage.emptyDir) || object.spec.storage.emptyDir == null) &&
+                    (!has(object.spec.storage.ephemeral) || object.spec.storage.ephemeral == null)
+              )
+            message: "Replication not available for ephemeral storage."

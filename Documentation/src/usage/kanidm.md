@@ -122,6 +122,61 @@ StatefulSet Pod template and is subject to its normal rollout behavior.
 Set the separate Helm value `priorityClassName` to assign a PriorityClass to the
 Kaniop operator Deployment itself.
 
+## Storage
+
+By default, the Kanidm data volume is backed by an
+[EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir). Set
+`spec.storage` to configure a persistent volume for all replica groups, or set
+`storage` on an individual replica group to override the top-level configuration
+for that group only. A per-group `storage` is used as a complete replacement for
+`spec.storage`; the two are not merged field by field. Groups without their own
+`storage` continue to use `spec.storage`.
+
+```yaml
+spec:
+  storage:
+    volumeClaimTemplate:
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 1Gi
+  replicaGroups:
+    - name: site-a
+      replicas: 1
+      storage:
+        volumeClaimTemplate:
+          spec:
+            accessModes: ["ReadWriteOnce"]
+            storageClassName: fast
+            resources:
+              requests:
+                storage: 10Gi
+    - name: site-b
+      replicas: 1
+```
+
+In this example `site-a` uses the 10Gi `fast` volume, while `site-b` falls back
+to the 1Gi `standard` volume from `spec.storage`. The API rejects additions,
+changes, and removals to `spec.storage` after creating the Kanidm resource, and
+likewise to `storage` for any existing replica group. Groups are matched by name,
+so reordering them and editing unrelated fields is allowed.
+
+New replica groups can choose their own storage when they are added. When
+replication is enabled, every replica group's effective storage must use a
+`volumeClaimTemplate` without an `emptyDir` or `ephemeral` option taking precedence.
+If the old group is PVC-backed, you can migrate to a new group with a distinct
+name before decommissioning it. If the old group uses `emptyDir` or `ephemeral`,
+plan a migration to a separate Kanidm cluster instead. Recreating a group with
+its old name can reuse retained PVCs and is not a supported migration method.
+Before upgrading, check any replicated cluster configured with overlapping
+storage options: older charts could accept a PVC template alongside an option
+that takes precedence, but the new admission policy rejects that configuration.
+
+The backup and restore controllers check that the primary replica group's
+effective storage is PVC-backed before proceeding.
+
 ## Outgoing Email
 
 Set `spec.mailSender` on a `Kanidm` resource to deploy a single
