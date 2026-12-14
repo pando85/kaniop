@@ -3,6 +3,7 @@ mod backup_transport;
 mod domain_appearance;
 mod replication;
 mod restore;
+mod storage_admission;
 mod upgrade;
 
 pub struct UploadOptions<'a> {
