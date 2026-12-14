@@ -20,13 +20,20 @@ spec:
     - expression: |
         object.metadata.name.size() <= 48 && object.metadata.name.size() + object.spec.replicaGroups.map(rg, rg.name.size()).max() <= 62
       message: "Invalid name. Too long name, subresource names must no more than 63 characters."
+    # A group's storage replaces the default. Match the controller's emptyDir/ephemeral precedence.
     - expression: |
         (
-          has(object.spec.storage) && has(object.spec.storage.volumeClaimTemplate) &&
-          object.spec.storage.volumeClaimTemplate != null
-        ) || (
           object.spec.replicaGroups.size() == 1 && object.spec.replicaGroups[0].replicas == 1 &&
           (!has(object.spec.externalReplicationNodes) || object.spec.externalReplicationNodes.size() == 0)
+        ) || object.spec.replicaGroups.all(rg,
+          has(rg.storage) && rg.storage != null
+            ? has(rg.storage.volumeClaimTemplate) && rg.storage.volumeClaimTemplate != null &&
+              (!has(rg.storage.emptyDir) || rg.storage.emptyDir == null) &&
+              (!has(rg.storage.ephemeral) || rg.storage.ephemeral == null)
+            : has(object.spec.storage) && object.spec.storage != null &&
+              has(object.spec.storage.volumeClaimTemplate) && object.spec.storage.volumeClaimTemplate != null &&
+              (!has(object.spec.storage.emptyDir) || object.spec.storage.emptyDir == null) &&
+              (!has(object.spec.storage.ephemeral) || object.spec.storage.ephemeral == null)
         )
       message: "Replication not available for ephemeral storage."
     - expression: |
