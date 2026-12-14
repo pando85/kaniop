@@ -163,15 +163,19 @@ changes, and removals to `spec.storage` after creating the Kanidm resource, and
 likewise to `storage` for any existing replica group. Groups are matched by name,
 so reordering them and editing unrelated fields is allowed.
 
-New replica groups can choose their own storage when they are added. To migrate
-storage, use a new group name and migrate the data before decommissioning the old
-group. Deleting and recreating a group with the same name can reuse retained PVCs
-and is not a supported migration method. When replication is enabled, every
-replica group's effective storage must use a `volumeClaimTemplate`.
+New replica groups can choose their own storage when they are added. When
+replication is enabled, every replica group's effective storage must use a
+`volumeClaimTemplate` without an `emptyDir` or `ephemeral` option taking precedence.
+If the old group is PVC-backed, you can migrate to a new group with a distinct
+name before decommissioning it. If the old group uses `emptyDir` or `ephemeral`,
+plan a migration to a separate Kanidm cluster instead. Recreating a group with
+its old name can reuse retained PVCs and is not a supported migration method.
+Before upgrading, check any replicated cluster configured with overlapping
+storage options: older charts could accept a PVC template alongside an option
+that takes precedence, but the new admission policy rejects that configuration.
 
-Backup and restore operate on the primary replica group, so that group's
-effective storage (its own `storage` when set, otherwise `spec.storage`) must be
-PVC-backed for a `KanidmBackupSchedule` or `KanidmRestore` to be accepted.
+The backup and restore controllers check that the primary replica group's
+effective storage is PVC-backed before proceeding.
 
 ## Outgoing Email
 

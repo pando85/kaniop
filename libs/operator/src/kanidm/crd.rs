@@ -699,9 +699,8 @@ pub struct ReplicaGroup {
     /// Choose storage when adding a new group. Reusing an old group name can reuse
     /// retained PVCs and is not a supported migration method.
     ///
-    /// Backup and restore operate on the primary replica group, so its effective storage
-    /// (this override when set, otherwise `spec.storage`) must be PVC-backed for a
-    /// `KanidmBackupSchedule` or `KanidmRestore` to be accepted.
+    /// The backup and restore controllers require the primary replica group's effective
+    /// storage (this override when set, otherwise `spec.storage`) to be PVC-backed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<KanidmStorage>,
 }
