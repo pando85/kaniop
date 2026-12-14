@@ -17,7 +17,7 @@ tests:
           path: spec.validations
           content:
             expression: |
-              (
+              (has(object.metadata.deletionTimestamp) && object.metadata.deletionTimestamp != null) || (
                 object.spec.replicaGroups.size() == 1 && object.spec.replicaGroups[0].replicas == 1 &&
                 (!has(object.spec.externalReplicationNodes) || object.spec.externalReplicationNodes.size() == 0)
               ) || object.spec.replicaGroups.all(rg,
