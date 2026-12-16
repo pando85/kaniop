@@ -6,7 +6,21 @@ cd "$(git rev-parse --show-toplevel)"
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$cargo_home"
-docker build --pull -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci
+
+# The --pull fetch of the rust:1-bookworm base image fails intermittently with
+# Docker Hub HTTP 429 responses, because hosted runners share outbound IPs.
+# Retry the fetch; a genuine Dockerfile failure still fails with its own output.
+for attempt in 1 2 3 4 5; do
+    if docker build --pull -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci; then
+        break
+    fi
+    if [ "$attempt" -eq 5 ]; then
+        echo "error: docker build failed after ${attempt} attempts" >&2
+        exit 1
+    fi
+    echo "docker build failed (attempt ${attempt}/5), retrying in 15s" >&2
+    sleep 15
+done
 
 docker run --rm \
     --user "$(id -u):$(id -g)" \

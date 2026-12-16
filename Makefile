@@ -335,6 +335,11 @@ integration-test: OPENTELEMETY_ENVAR_DEFINITION := OPENTELEMETRY_ENDPOINT_URL=lo
 integration-test: export KANIDM_DEV_YOLO=1 # avoid Kanidm client exiting silently in dev profile
 integration-test: cross
 integration-test:	## run integration tests
+	@for attempt in 1 2 3 4 5; do \
+		if docker pull grafana/tempo:2.6.0; then break; fi; \
+		if [ $$attempt -eq 5 ]; then echo "error: pulling grafana/tempo:2.6.0 failed after $$attempt attempts" >&2; exit 1; fi; \
+		echo "Tempo pull failed (attempt $$attempt/5), retrying in 15s"; sleep 15; \
+	done
 	@docker run -d --name tempo \
 		-v $(shell pwd)/tests/integration/config/tempo.yaml:/etc/tempo.yaml \
 		-p 4317:4317 \
