@@ -336,23 +336,15 @@ integration-test: export KANIDM_DEV_YOLO=1 # avoid Kanidm client exiting silentl
 integration-test: cross
 integration-test:	## run integration tests
 	@docker rm -f tempo >/dev/null 2>&1 || true
-	@docker logout >/dev/null 2>&1 || true
-	@for attempt in 1 2 3; do \
-		echo "Starting Tempo container (attempt $$attempt)..."; \
-		if docker run -d --name tempo \
-			-v $(shell pwd)/tests/integration/config/tempo.yaml:/etc/tempo.yaml \
-			-p 4317:4317 \
-			grafana/tempo:2.6.0 -config.file=/etc/tempo.yaml; then \
-			echo "Tempo container started successfully"; \
-			break; \
-		fi; \
-		if [ $$attempt -eq 3 ]; then \
-			echo "Failed to start Tempo container after 3 attempts"; \
-			exit 1; \
-		fi; \
-		echo "Attempt $$attempt failed, retrying in 5 seconds..."; \
-		sleep 5; \
+	@for attempt in 1 2 3 4 5 6; do \
+		if docker pull grafana/tempo:2.6.0; then break; fi; \
+		if [ $$attempt -eq 6 ]; then echo "error: pulling grafana/tempo:2.6.0 failed after $$attempt attempts" >&2; exit 1; fi; \
+		echo "Tempo pull failed (attempt $$attempt/6), retrying in $$((attempt * 15))s"; sleep $$((attempt * 15)); \
 	done
+	@docker run -d --name tempo \
+		-v $(shell pwd)/tests/integration/config/tempo.yaml:/etc/tempo.yaml \
+		-p 4317:4317 \
+		grafana/tempo:2.6.0 -config.file=/etc/tempo.yaml
 	@if [ "$(CARGO)" = "cargo" ]; then  \
 		export $(OPENTELEMETY_ENVAR_DEFINITION); \
 	else \
