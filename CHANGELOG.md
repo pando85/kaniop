@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.27.0](https://github.com/pando85/kaniop/tree/v0.27.0) - 2026-12-16
+
+### Added
+
+- kanidm: Allow per-replica-group storage overrides ([97dc7f3](https://github.com/pando85/kaniop/commit/97dc7f304c06d2c6679cc2cf774546fff7ae7571))
+
+### Fixed
+
+- oauth2: Preserve colons in claim map values ([e1ce9ed](https://github.com/pando85/kaniop/commit/e1ce9edd0d83a495e66990768069d9e976552386))
+- oauth2: Preserve colons in scope map values ([b244108](https://github.com/pando85/kaniop/commit/b244108c80a1f260fd7cfbb38565dfc6aaa23165))
+
+### Build
+
+- deps: Update pre-commit hook renovatebot/pre-commit-hooks to v44.264.1 ([17b6f8f](https://github.com/pando85/kaniop/commit/17b6f8f303715eca5a1cd6e7c85d0cb2109aef6c))
+- deps: Update pre-commit hook renovatebot/pre-commit-hooks to v45 ([e12cf61](https://github.com/pando85/kaniop/commit/e12cf611c40dc4b28a6669d729427aab4741a669))
+- deps: Update Rust crate http to v1.6.0 ([da3d77b](https://github.com/pando85/kaniop/commit/da3d77bf5fd3c5a95ed46d3095f80e3ec411db4d))
+- deps: Update Rust crate rust-s3 to 0.39 ([6cff900](https://github.com/pando85/kaniop/commit/6cff900fdac7c6cffadeee247a46ca08cfe7dab5))
+- deps: Update Rust crate jiff to v1.1.0 ([4169bc8](https://github.com/pando85/kaniop/commit/4169bc818226b0ffd4b9a8ec065c6f44828c83df))
+- deps: Update Rust crate backon to v1.7.0 ([535c074](https://github.com/pando85/kaniop/commit/535c0742584ee65be61d42dc20e62fc6b63bbdb9))
+- deps: Update ghcr.io/rash-sh/rash Docker tag to v3.1.0 ([5bae991](https://github.com/pando85/kaniop/commit/5bae991ad1a4f44ab6634e646c200106f4682573))
+- deps: Update ghcr.io/rash-sh/rash Docker tag to v3.1.1 ([503d83d](https://github.com/pando85/kaniop/commit/503d83d68bc98e38419eae1b95dda7bc24ffdc81))
+- deps: Update dependency helm/helm to v4.3.3 ([cab064a](https://github.com/pando85/kaniop/commit/cab064a17c993c9cc62665d48b97efc392216741))
+- deps: Update Rust crate serde_json to v1.0.156 ([6706dbd](https://github.com/pando85/kaniop/commit/6706dbda46926d5a2b5cff5eaa176d930346ec47))
+- deps: Update Rust crate hyper to v1.13.1 ([baf6c72](https://github.com/pando85/kaniop/commit/baf6c72275d3c514b49658bf701cd477e69c6214))
+- deps: Update Rust crate serde to v1.0.230 ([a8f8c89](https://github.com/pando85/kaniop/commit/a8f8c89e47dda4e90864095051229c15c659bd02))
+- deps: Update Rust crate jiff to v1.1.1 ([b3a6111](https://github.com/pando85/kaniop/commit/b3a61116a26ea71017b5b3f711a0ab2c0e860df7))
+- deps: Update Rust crate rustls to v0.23.48 ([7a84a13](https://github.com/pando85/kaniop/commit/7a84a131a1923e41c315b01f65423e2e0abf952d))
+- deps: Update dependency kubernetes/kubernetes to v1.37.4 ([54dbb5a](https://github.com/pando85/kaniop/commit/54dbb5a82c7bc09f16ea9b20ac3d95e0126cb9a0))
+- deps: Update Rust crate rand to v0.10.5 ([789bcb6](https://github.com/pando85/kaniop/commit/789bcb623e3d217b41e491be6cb012c20eae80f8))
+- deps: Update Rust crate chrono to v0.4.46 ([b0a2eac](https://github.com/pando85/kaniop/commit/b0a2eac3bbdd87ea96c6b93c8cbb9208ac91a89c))
+- deps: Update Rust crate tonic to v0.14.10 ([d260a3b](https://github.com/pando85/kaniop/commit/d260a3b9136b69137ab3d55f9d398605e4377fa3))
+- deps: Update Rust crate hyper-util to v0.1.22 ([b0af3d6](https://github.com/pando85/kaniop/commit/b0af3d68827f62a14795188f723ea0dc42c629a0))
+- deps: Update Rust crate rustls to v0.23.49 ([86db14f](https://github.com/pando85/kaniop/commit/86db14f95f27919d617afc7ef935f562dd0814c8))
+- deps: Update Rust crate tokio to v1.54.2 ([0025938](https://github.com/pando85/kaniop/commit/0025938050bef642c94c6d4b0a7a129b285bc2ef))
+- deps: Update clechasseur/rs-clippy-check action to v6.1.3 ([ccc10f5](https://github.com/pando85/kaniop/commit/ccc10f528da876dc6998bd6ac3a09ff5cadf3327))
+- deps: Update Rust crate testcontainers to 0.29 ([ca33275](https://github.com/pando85/kaniop/commit/ca332757ac5bf2e79ff7f1d1540f7fff5d4bd803))
+- deps: Update ghcr.io/rash-sh/rash Docker tag to v3.1.2 ([6c68456](https://github.com/pando85/kaniop/commit/6c684560663481a8fdc9654e9c22922b38efb2c5))
+- deps: Update Rust crate json-patch to v6 ([eac4236](https://github.com/pando85/kaniop/commit/eac42366cfd786cf8dda0c529b7690d66615a760))
+- deps: Update kanidm to 1.12.4 ([50a881c](https://github.com/pando85/kaniop/commit/50a881c5d2be4c4b5b275bfeeee82cc03c476dfe))
+- deps: Update tokio-tracing monorepo ([1cc8f46](https://github.com/pando85/kaniop/commit/1cc8f4617a458b0641430e65e11b6c9d93176bd3))
+- deps: Update Rust crate tonic to v0.14.11 ([dc1a0bb](https://github.com/pando85/kaniop/commit/dc1a0bb4b000b649036e9348f1441ded2fff035f))
+
 ## [v0.26.0](https://github.com/pando85/kaniop/tree/v0.26.0) - 2026-11-30
 
 ### Added
