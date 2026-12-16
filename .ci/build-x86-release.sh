@@ -6,7 +6,27 @@ cd "$(git rev-parse --show-toplevel)"
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$cargo_home"
-docker build --pull -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci
+
+# Hosted runners share outbound IPs and Docker Hub throttles the anonymous
+# token request, so fetching the base image fails intermittently with 401 or
+# 429 responses from auth.docker.io. Pull it on its own with retries and let
+# the build resolve it from the local image store. A real failure is never
+# hidden: an exhausted pull aborts the job and the build keeps --pull=false
+# only because this step already fetched the newest tag.
+base_image=$(awk '$1 == "FROM" {print $2; exit}' .ci/x86-release.Dockerfile)
+for attempt in 1 2 3 4 5 6; do
+    if docker pull "$base_image"; then
+        break
+    fi
+    if [ "$attempt" -eq 6 ]; then
+        echo "error: pulling ${base_image} failed after ${attempt} attempts" >&2
+        exit 1
+    fi
+    echo "pulling ${base_image} failed (attempt ${attempt}/6), retrying in $((attempt * 15))s" >&2
+    sleep "$((attempt * 15))"
+done
+
+docker build --pull=false -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci
 
 docker run --rm \
     --user "$(id -u):$(id -g)" \
