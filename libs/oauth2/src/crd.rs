@@ -361,7 +361,7 @@ impl KanidmClaimMap {
     }
 
     pub fn from(s: &str) -> Option<Self> {
-        let parts = s.split(':').collect::<Vec<_>>();
+        let parts = s.splitn(4, ':').collect::<Vec<_>>();
         if parts.len() != 4 {
             return None;
         }
@@ -672,6 +672,26 @@ mod tests {
             KanidmClaimMap::from(r#"claim_name:group_name: :"foo,boo""#)
                 .unwrap()
                 .normalize(),
+            claim_map,
+        );
+    }
+
+    #[test]
+    fn test_kanidm_claim_map_from_value_with_colon() {
+        let claim_map = KanidmClaimMap {
+            name: "n8n_instance_role".to_string(),
+            join_strategy: KanidmClaimMapJoinStrategy::Csv,
+            values_map: BTreeSet::from([KanidmClaimsValuesMap {
+                group: "app-admins@example.com".to_string(),
+                values: vec!["global:admin".to_string()],
+            }]),
+        };
+
+        assert_eq!(
+            KanidmClaimMap::from(
+                r#"n8n_instance_role:app-admins@example.com:,:"global:admin""#
+            )
+            .unwrap(),
             claim_map,
         );
     }
