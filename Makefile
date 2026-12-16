@@ -335,10 +335,24 @@ integration-test: OPENTELEMETY_ENVAR_DEFINITION := OPENTELEMETRY_ENDPOINT_URL=lo
 integration-test: export KANIDM_DEV_YOLO=1 # avoid Kanidm client exiting silently in dev profile
 integration-test: cross
 integration-test:	## run integration tests
-	@docker run -d --name tempo \
-		-v $(shell pwd)/tests/integration/config/tempo.yaml:/etc/tempo.yaml \
-		-p 4317:4317 \
-		grafana/tempo:2.6.0 -config.file=/etc/tempo.yaml
+	@docker rm -f tempo >/dev/null 2>&1 || true
+	@docker logout >/dev/null 2>&1 || true
+	@for attempt in 1 2 3; do \
+		echo "Starting Tempo container (attempt $$attempt)..."; \
+		if docker run -d --name tempo \
+			-v $(shell pwd)/tests/integration/config/tempo.yaml:/etc/tempo.yaml \
+			-p 4317:4317 \
+			grafana/tempo:2.6.0 -config.file=/etc/tempo.yaml; then \
+			echo "Tempo container started successfully"; \
+			break; \
+		fi; \
+		if [ $$attempt -eq 3 ]; then \
+			echo "Failed to start Tempo container after 3 attempts"; \
+			exit 1; \
+		fi; \
+		echo "Attempt $$attempt failed, retrying in 5 seconds..."; \
+		sleep 5; \
+	done
 	@if [ "$(CARGO)" = "cargo" ]; then  \
 		export $(OPENTELEMETY_ENVAR_DEFINITION); \
 	else \

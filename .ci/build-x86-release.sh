@@ -6,7 +6,24 @@ cd "$(git rev-parse --show-toplevel)"
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 mkdir -p "$cargo_home"
-docker build --pull -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci
+
+# Clear any stale Docker credentials that might cause pull failures
+docker logout >/dev/null 2>&1 || true
+
+# Retry Docker build with pull to handle transient registry issues
+for attempt in 1 2 3; do
+    echo "Building Docker image (attempt $attempt)..."
+    if docker build --pull -f .ci/x86-release.Dockerfile -t kaniop-x86-release-builder .ci; then
+        echo "Docker image built successfully"
+        break
+    fi
+    if [ $attempt -eq 3 ]; then
+        echo "Failed to build Docker image after 3 attempts"
+        exit 1
+    fi
+    echo "Attempt $attempt failed, retrying in 5 seconds..."
+    sleep 5
+done
 
 docker run --rm \
     --user "$(id -u):$(id -g)" \
