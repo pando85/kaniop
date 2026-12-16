@@ -305,12 +305,8 @@ impl KanidmScopeMap {
         }
     }
     pub fn from(s: &str) -> Option<Self> {
-        let parts = s.split(':').collect::<Vec<_>>();
-        if parts.len() != 2 {
-            return None;
-        }
-        let group = parts[0].to_string();
-        let proto_scopes = parts[1];
+        let (group, proto_scopes) = s.split_once(':')?;
+        let group = group.to_string();
         if proto_scopes.starts_with(" {").not() || proto_scopes.ends_with('}').not() {
             return None;
         }
@@ -578,6 +574,31 @@ mod tests {
                 scopes: vec!["scope1".to_string()],
             }
         );
+    }
+
+    #[test]
+    fn test_kanidm_scope_map_from_values_with_colons() {
+        let scope_map = KanidmScopeMap {
+            group: "test_group".to_string(),
+            scopes: vec![
+                "https://example.com".to_string(),
+                "openid".to_string(),
+                "users:read".to_string(),
+                "users:write".to_string(),
+            ],
+        };
+
+        assert_eq!(
+            KanidmScopeMap::from(
+                r#"test_group@test.example.com: {"users:write", "openid", "https://example.com", "users:read"}"#
+            )
+            .unwrap()
+            .normalize(),
+            scope_map,
+        );
+
+        assert!(KanidmScopeMap::from(r#"test_group {"users:read"}"#).is_none());
+        assert!(KanidmScopeMap::from(r#"test_group:{"users:read"}"#).is_none());
     }
 
     #[test]
