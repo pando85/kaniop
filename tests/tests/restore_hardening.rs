@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Once;
 use std::time::Duration;
 
-use e2e::kanidm::get_dependency_version;
+use e2e::kanidm::kanidm_image;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::batch::v1::Job;
@@ -130,10 +130,7 @@ async fn create_tls_secret(client: &Client, name: &str) {
 
 async fn create_kanidm(client: &Client, name: &str, replicas: i32) -> Kanidm {
     create_tls_secret(client, name).await;
-    let image = format!(
-        "kanidm/server:{}",
-        get_dependency_version().expect("Kanidm dependency version")
-    );
+    let image = kanidm_image();
     let spec = serde_json::from_value(json!({
         "domain": "idm.example.com",
         "image": image,

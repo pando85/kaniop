@@ -4,7 +4,7 @@ use super::{
     DEFAULT_REPLICA_GROUP_NAME, STORAGE_VOLUME_CLAIM_TEMPLATE_JSON, is_kanidm, is_kanidm_false,
     is_statefulset_ready, setup, wait_for, wait_for_replication_success_with_timeout,
 };
-use crate::kanidm::get_dependency_version;
+use crate::kanidm::{get_dependency_version, kanidm_image_override, upstream_kanidm_image};
 use crate::test::poll_until;
 
 use backon::{ExponentialBuilder, Retryable};
@@ -109,10 +109,15 @@ e2e_test!(
     kanidm_upgrade_ha_cluster,
     {
         let name = "test-upgrade-ha-cluster";
-        let prev_version = previous_minor_version();
-        let current_version = get_dependency_version().unwrap();
-        let prev_image = format!("kanidm/server:{prev_version}");
-        let current_image = format!("kanidm/server:{current_version}");
+        let (prev_image, current_image) = match kanidm_image_override() {
+            // In-place swap from the upstream release of the locked client to the override
+            // image, the supported migration path of a drop-in fork.
+            Some(image) => (upstream_kanidm_image(), image),
+            None => (
+                format!("kanidm/server:{}", previous_minor_version()),
+                format!("kanidm/server:{}", get_dependency_version().unwrap()),
+            ),
+        };
 
         let mut spec_patch = json!({
             "image": prev_image,

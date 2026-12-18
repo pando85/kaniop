@@ -20,3 +20,51 @@ pub fn get_dependency_version() -> Option<String> {
     }
     None
 }
+
+/// Server image override, e.g. a drop-in Kanidm fork such as `ghcr.io/pando85/kubidmd`.
+pub const KANIDM_IMAGE_ENV: &str = "E2E_KANIDM_IMAGE";
+/// Expected default mail sender image when the server image is overridden.
+pub const KANIDM_TOOLS_IMAGE_ENV: &str = "E2E_KANIDM_TOOLS_IMAGE";
+/// RADIUS image when the server image is overridden.
+pub const RADIUS_IMAGE_ENV: &str = "E2E_RADIUS_IMAGE";
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Upstream Kanidm server image of the locked `kanidm_client` version.
+pub fn upstream_kanidm_image() -> String {
+    format!("kanidm/server:{}", get_dependency_version().unwrap())
+}
+
+/// Server image override from `E2E_KANIDM_IMAGE`, if any.
+pub fn kanidm_image_override() -> Option<String> {
+    non_empty_env(KANIDM_IMAGE_ENV)
+}
+
+/// Server image the e2e suite deploys: `E2E_KANIDM_IMAGE` or the upstream locked version.
+pub fn kanidm_image() -> String {
+    kanidm_image_override().unwrap_or_else(upstream_kanidm_image)
+}
+
+/// Mail sender image the operator is expected to derive from [`kanidm_image`].
+pub fn default_tools_image() -> String {
+    match kanidm_image_override() {
+        Some(_) => non_empty_env(KANIDM_TOOLS_IMAGE_ENV).unwrap_or_else(|| {
+            panic!("{KANIDM_TOOLS_IMAGE_ENV} is required when {KANIDM_IMAGE_ENV} is set")
+        }),
+        None => format!("kanidm/tools:{}", get_dependency_version().unwrap()),
+    }
+}
+
+/// RADIUS image to deploy, explicit when the server image is overridden.
+pub fn radius_image_override() -> Option<String> {
+    kanidm_image_override().map(|_| {
+        non_empty_env(RADIUS_IMAGE_ENV).unwrap_or_else(|| {
+            panic!("{RADIUS_IMAGE_ENV} is required when {KANIDM_IMAGE_ENV} is set")
+        })
+    })
+}
