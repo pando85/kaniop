@@ -979,7 +979,8 @@ spec:
   #   # Defaults to 15 seconds.
   #   connectTimeoutSeconds: 15
   #   # Optional custom image for the mail sender deployment.
-  #   # Defaults to `kanidm/tools:<version>` matching the Kanidm server image version.
+  #   # Defaults to `kanidm/tools:<version>` matching the Kanidm server image version, or
+  #   # `ghcr.io/pando85/kubidm-tools:<version>` for a `ghcr.io/pando85/kubidmd` server image.
   #   image: kanidm/tools:latest
   #   # Optional container-level security context for the mail sender.
   #   # Unspecified fields retain the restricted Pod Security defaults or inherit

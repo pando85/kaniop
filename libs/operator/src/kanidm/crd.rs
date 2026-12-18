@@ -506,7 +506,8 @@ pub struct MailSenderSpec {
     pub connect_timeout_seconds: Option<i32>,
 
     /// Optional custom image for the mail sender deployment.
-    /// Defaults to `kanidm/tools:<version>` matching the Kanidm server image version.
+    /// Defaults to `kanidm/tools:<version>` matching the Kanidm server image version, or
+    /// `ghcr.io/pando85/kubidm-tools:<version>` for a `ghcr.io/pando85/kubidmd` server image.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 

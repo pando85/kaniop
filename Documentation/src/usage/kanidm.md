@@ -344,7 +344,9 @@ By default, Kaniop follows Kanidm's **Docker Hub release convention**:
 `spec.image` (for example, `1.11.2`), but the server image's `@sha256:...`
 digest is **never inherited** because the tools image has a different digest.
 
-The default does not implement any GHCR-specific or registry-specific image
+The only other translation is for [Kubidm](#kubidm-server-images):
+`ghcr.io/pando85/kubidmd:<tag>` uses `ghcr.io/pando85/kubidm-tools:<tag>`.
+The default does not implement any other registry-specific image
 translation. Set `spec.mailSender.image` to **any desired image reference**
 (including a private mirror or an independently pinned tools digest) to
 override the derived image completely:
@@ -377,7 +379,7 @@ tag. Kaniop handles them as follows:
 | Component | Image reference | Digest and override behavior |
 | --- | --- | --- |
 | Kanidm server StatefulSet | `spec.image` (default `kanidm/server:latest`) | Used verbatim, including a pinned digest; an explicit `spec.containers` override for container `kanidm` takes precedence (advanced/unsupported customization). |
-| Kanidm mail sender | `spec.mailSender.image`, otherwise `kanidm/tools:<server-tag>` | The derived image uses the server **tag only**, never its digest. The explicit mail sender image is used verbatim. |
+| Kanidm mail sender | `spec.mailSender.image`, otherwise `kanidm/tools:<server-tag>` (`ghcr.io/pando85/kubidm-tools:<server-tag>` for Kubidm) | The derived image uses the server **tag only**, never its digest. The explicit mail sender image is used verbatim. |
 | `KanidmRestore` restore/verify and safety-backup Jobs | `KanidmRestore.spec.restoreImage` | Used verbatim; for safety, the reference must match the target `Kanidm.spec.image` exactly and must be immutable (versioned or digest-pinned). |
 | Backup transfer and discovery Jobs | Kaniop data-mover image | Independent of the Kanidm server and tools images. |
 | Replication-config init container | Rash image | Independent of the Kanidm server and tools images; not derived from either. |
@@ -386,6 +388,20 @@ The Kanidm upgrade/version checks parse an image tag without its
 `@sha256:...` digest or registry port. An image reference containing only
 a digest has **no tag** to infer; this does not change the image supplied
 directly to Kubernetes.
+
+### Kubidm server images
+
+[Kubidm](https://github.com/pando85/kubidm) is a drop-in fork of Kanidm: an
+existing Kanidm cluster migrates by changing only `spec.image` to
+`ghcr.io/pando85/kubidmd:<tag>`. A Kubidm release is versioned after the
+upstream series it ships, one minor series ahead of the Kanidm release it
+replaces (Kanidm 1.12.x upgrades to Kubidm 1.13.x). For images of the official
+`ghcr.io/pando85/kubidmd` repository, the client SDK compatibility check
+therefore accepts the same major version and up to one minor version newer than
+the operator's Kanidm client. The upgrade pre-check still allows a single minor
+series step, so migrate from the latest Kanidm series supported by the operator.
+The mail sender and RADIUS images default to their Kubidm counterparts
+(`ghcr.io/pando85/kubidm-tools` and `ghcr.io/pando85/radius`).
 
 ### Disabling upgrade checks
 
