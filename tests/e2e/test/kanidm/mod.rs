@@ -3,6 +3,7 @@ mod backup_transport;
 mod domain_appearance;
 mod replication;
 mod restore;
+mod restore_marker;
 mod storage_admission;
 mod upgrade;
 
