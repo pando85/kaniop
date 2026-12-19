@@ -457,7 +457,9 @@ jobs:
     needs: [build-e2e-images, resolve-kubidm-images]
     # Upstream shards must not depend on the Kubidm images being resolvable.
     if: ${{ !cancelled() && needs.build-e2e-images.result == 'success' }}
-    timeout-minutes: 45
+    # The HA, backup and restore shards run serial tests that take close to 40 minutes, and a
+    # failed test is retried once, so they get more headroom than the other shards.
+    timeout-minutes: ${{ contains(fromJSON('["kanidm-ha", "kanidm-backup", "kanidm-restore"]'), matrix.shard) && 90 || 45 }}
     env:
       CARGO_TARGET: ${{ matrix.job.target }}
       SKIP_IMAGE_BUILD: "1"
