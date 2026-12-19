@@ -388,8 +388,8 @@ jobs:
       # Image tag to test; replace with a release tag or `<tag>@sha256:<digest>` to pin.
       KUBIDM_TAG: devel
       KUBIDM_REGISTRY: ghcr.io/pando85
-      # The image must contain this commit (Kanidm drop-in migration).
-      KUBIDM_REQUIRED_COMMIT: fdef00ffd1aa1d866fee4aba3148a6a44843df04
+      # The image must contain this commit (replication auto-refresh fix).
+      KUBIDM_REQUIRED_COMMIT: 33aa5933669ffb6413c80efa3f746c47b955b315
     steps:
       - name: Resolve image digests and revision
         id: resolve
