@@ -2299,6 +2299,25 @@ async fn read_source_prep_result(
     })
 }
 
+/// Group of the data mover image (`USER 65532:65532`), which downloads the source payload.
+const DATA_MOVER_GID: i64 = 65532;
+
+/// The group that both the source preparation job, which downloads the source payload as
+/// the data mover user, and the database restore job, which reads it as the server image's
+/// user, belong to. The payload is shared with this group only (mode 0640): the restore job
+/// drops every capability, so even as root it can not read a file owned by another user.
+///
+/// It is the target's `fsGroup` when it sets one (every pod of the target already belongs
+/// to it), otherwise the data mover's own group.
+fn restore_payload_group(target: &Kanidm) -> i64 {
+    target
+        .spec
+        .security_context
+        .as_ref()
+        .and_then(|security_context| security_context.fs_group)
+        .unwrap_or(DATA_MOVER_GID)
+}
+
 fn source_job_pod_security_context(
     target: &Kanidm,
 ) -> k8s_openapi::api::core::v1::PodSecurityContext {
@@ -2307,6 +2326,15 @@ fn source_job_pod_security_context(
         type_: "RuntimeDefault".to_string(),
         ..Default::default()
     });
+    // A supplemental group, rather than an `fsGroup`, so that the target's volume is not
+    // re-owned: only the processes of these jobs gain the group.
+    if security_context.fs_group.is_none() {
+        let group = restore_payload_group(target);
+        let groups = security_context.supplemental_groups.get_or_insert_with(Vec::new);
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
     security_context
 }
 
@@ -3154,6 +3182,7 @@ fn build_download_operation_doc(
         "expectedKanidmUid": expected_source_uid,
         "expectedDomain": target.spec.domain,
         "outputPath": format!("{DATA_PATH}/source-payload.json.gz"),
+        "outputGroup": restore_payload_group(target),
         "resultPath": "/run/kaniop-result/result.json",
         "maxRetries": 3,
         "encryptionMode": enc_mode,
@@ -3746,6 +3775,65 @@ mod tests {
                 .map(|profile| profile.type_.as_str()),
             Some("RuntimeDefault")
         );
+    }
+
+    #[test]
+    fn source_job_security_context_shares_the_data_mover_group_without_fs_group() {
+        let mut target = super::super::crd::Kanidm::default();
+        let ctx = super::source_job_pod_security_context(&target);
+        assert_eq!(ctx.supplemental_groups, Some(vec![super::DATA_MOVER_GID]));
+        assert_eq!(ctx.fs_group, None);
+        assert_eq!(super::restore_payload_group(&target), super::DATA_MOVER_GID);
+
+        target.spec.security_context = Some(k8s_openapi::api::core::v1::PodSecurityContext {
+            run_as_user: Some(389),
+            supplemental_groups: Some(vec![390, super::DATA_MOVER_GID]),
+            ..Default::default()
+        });
+        let ctx = super::source_job_pod_security_context(&target);
+        assert_eq!(ctx.run_as_user, Some(389));
+        assert_eq!(
+            ctx.supplemental_groups,
+            Some(vec![390, super::DATA_MOVER_GID])
+        );
+    }
+
+    #[test]
+    fn restore_payload_group_is_the_target_fs_group_when_set() {
+        let mut target = super::super::crd::Kanidm::default();
+        target.spec.security_context = Some(k8s_openapi::api::core::v1::PodSecurityContext {
+            fs_group: Some(389),
+            ..Default::default()
+        });
+        assert_eq!(super::restore_payload_group(&target), 389);
+        let ctx = super::source_job_pod_security_context(&target);
+        assert_eq!(ctx.supplemental_groups, None);
+    }
+
+    #[test]
+    fn download_operation_shares_the_payload_with_the_restore_payload_group() {
+        let mut target = super::super::crd::Kanidm::default();
+        target.spec.domain = "idm.example.com".to_string();
+        let doc = super::build_download_operation_doc(
+            &target,
+            "manifest.json",
+            "backup-id",
+            "source-uid",
+            "bucket",
+            "prefix",
+            "https://s3.example.com",
+            "us-east-1",
+            false,
+            false,
+            None,
+            None,
+        );
+        let doc: kaniop_backup_core::operation::OperationDocument =
+            serde_json::from_str(&doc).unwrap();
+        let kaniop_backup_core::operation::OperationSpec::Download(op) = doc.spec else {
+            panic!("expected a download operation");
+        };
+        assert_eq!(op.output_group, Some(super::DATA_MOVER_GID as u32));
     }
 
     #[test]
