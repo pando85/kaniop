@@ -111,6 +111,11 @@ pub struct DownloadOperation {
     pub expected_kanidm_uid: String,
     pub expected_domain: String,
     pub output_path: String,
+    /// Group allowed to read the downloaded payload. When set, the output file is given
+    /// this group and mode 0640, so that a job running as another user but sharing the
+    /// group (the database restore job) can read it. When unset, it is owner-only (0600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_group: Option<u32>,
     pub result_path: String,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
@@ -627,6 +632,7 @@ mod tests {
                 expected_kanidm_uid: "k-uid".to_string(),
                 expected_domain: "idm.example.com".to_string(),
                 output_path: "/staging/payload".to_string(),
+                output_group: None,
                 result_path: "/result/result.json".to_string(),
                 max_retries: 3,
                 manifest_only: false,
