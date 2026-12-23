@@ -196,6 +196,7 @@ runtimeClassName: ""
 ## If unset or empty, Kubernetes uses its default priority.
 priorityClassName: ""
 
+## DNS settings of the operator pods, in addition to those generated from the DNS policy.
 dnsConfig: {}
 # nameservers:
 #   - 1.2.3.4
