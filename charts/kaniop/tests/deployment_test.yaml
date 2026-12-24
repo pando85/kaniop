@@ -276,3 +276,17 @@ tests:
       - equal:
           path: spec.template.spec.priorityClassName
           value: platform-high
+
+  - it: Should render the DNS config
+    set:
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "2"
+    asserts:
+      - equal:
+          path: spec.template.spec.dnsConfig
+          value:
+            options:
+              - name: ndots
+                value: "2"
