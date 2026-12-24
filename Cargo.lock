@@ -3710,6 +3710,7 @@ dependencies = [
  "opentelemetry_sdk 0.33.1",
  "pin-project",
  "reqwest 0.13.5",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.24",
