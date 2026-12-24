@@ -32,7 +32,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7.12"
-tower = "0.5"
+tower = { version = "0.5", features = ["timeout"] }
 tracing = { workspace = true }
 hyper-util = { version = "0.1.9", features = ["client-legacy", "http1", "tokio"] }
 url-escape = "0.1.2"
@@ -44,3 +44,4 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util", "net", "time"] }

@@ -1,4 +1,5 @@
 use thiserror::Error;
+use tower::timeout::error::Elapsed;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -141,6 +142,8 @@ impl Error {
             },
             Error::KubeError(_, e) => match &**e {
                 kube::Error::Api(ae) => ae.code == 429 || ae.code >= 500,
+                // The API server did not answer in time, see `new_client_with_metrics`.
+                kube::Error::Service(e) => e.is::<Elapsed>(),
                 _ => false,
             },
             Error::KubeExecError(_) => true,
