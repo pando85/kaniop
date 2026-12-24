@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.27.1](https://github.com/pando85/kaniop/tree/v0.27.1) - 2026-12-24
+
+### Fixed
+
+- k8s-util: Limit the wait for Kubernetes API responses ([1c6bb2f](https://github.com/pando85/kaniop/commit/1c6bb2fcf0f05de866dce544a7899bee1e5a6328))
+
+### Build
+
+- deps: Update dependency kubernetes/kubernetes to v1.38.0 ([bab079a](https://github.com/pando85/kaniop/commit/bab079a7d6e1ade105f1769d8a96cd70d6df3dd4))
+- deps: Update Rust crate backon to v1.7.1 ([356b05d](https://github.com/pando85/kaniop/commit/356b05d088ccf4bbb8b5c3efbdcd73ba5a54d7df))
+- deps: Update Rust crate notify to v9.0.1 ([eb33879](https://github.com/pando85/kaniop/commit/eb338799e54ad1fb8fec8f638e42703c1df04177))
+- deps: Update Rust crate openssl to v0.10.83 ([68d15cb](https://github.com/pando85/kaniop/commit/68d15cb365fbedb6a5a84dee7a40039e6f9453f3))
+- deps: Update Rust crate tokio to v1.55.0 ([878ccb3](https://github.com/pando85/kaniop/commit/878ccb3e5ac071995aa064d1d4ed21ffd9a456e9))
+- deps: Update Rust crate uuid to v1.30.0 ([2854887](https://github.com/pando85/kaniop/commit/2854887635a2fee7b765b62958ec9f242d44090e))
+- deps: Update Rust crate thiserror to v2.0.23 ([62dd8e7](https://github.com/pando85/kaniop/commit/62dd8e72f679cfd57ea8159f1adcefe69d5328b3))
+- deps: Update Rust crate thiserror to v2.0.24 ([8ba0313](https://github.com/pando85/kaniop/commit/8ba0313c69d23ab9aee791f09e9a40ec3d7f3715))
+
 ## [v0.27.0](https://github.com/pando85/kaniop/tree/v0.27.0) - 2026-12-16
 
 ### Added
