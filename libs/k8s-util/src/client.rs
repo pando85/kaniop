@@ -88,6 +88,7 @@ mod tests {
     use k8s_openapi::api::core::v1::Namespace;
     use kube::Api;
     use kube::api::{WatchEvent, WatchParams};
+    use rustls::crypto::aws_lc_rs::default_provider;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -96,6 +97,8 @@ mod tests {
     /// An API server that reads the request, sends `headers` at once and `body` after `delay`,
     /// and then keeps the connection open.
     async fn client_for(headers: &'static str, delay: Duration, body: &'static str) -> Client {
+        // Fails when another test has already installed it.
+        let _ = default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
