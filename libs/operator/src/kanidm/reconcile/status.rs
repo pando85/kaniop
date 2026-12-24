@@ -202,7 +202,7 @@ impl StatusExt for Kanidm {
                 Some(tag) => {
                     let upgrade_check = self.run_upgrade_pre_check(ctx.clone()).await;
                     let compatibility_result = match desired_image_tag {
-                        Some(desired) if !version::is_version_compatible(&desired) => {
+                        Some(desired) if !version::is_image_compatible(&self.spec.image) => {
                             publish_incompatible_version_event(&ctx, self, &desired).await
                         }
                         _ => VersionCompatibilityResult::Compatible,
@@ -215,11 +215,12 @@ impl StatusExt for Kanidm {
                 }
                 None => match desired_image_tag {
                     Some(desired) => {
-                        let compatibility_result = if !version::is_version_compatible(&desired) {
-                            publish_incompatible_version_event(&ctx, self, &desired).await
-                        } else {
-                            VersionCompatibilityResult::Compatible
-                        };
+                        let compatibility_result =
+                            if !version::is_image_compatible(&self.spec.image) {
+                                publish_incompatible_version_event(&ctx, self, &desired).await
+                            } else {
+                                VersionCompatibilityResult::Compatible
+                            };
                         Some(KanidmVersionStatus {
                             image_tag: desired,
                             upgrade_check_result: KanidmUpgradeCheckResult::Passed,

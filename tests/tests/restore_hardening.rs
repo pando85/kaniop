@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Once;
 use std::time::Duration;
 
-use e2e::kanidm::get_dependency_version;
+use e2e::kanidm::kanidm_image;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::batch::v1::Job;
@@ -28,6 +28,11 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use serde_json::json;
 use serial_test::serial;
 use tokio::time::{Instant, sleep};
+
+#[path = "../e2e/test/kanidm/restore_marker.rs"]
+mod restore_marker;
+
+use restore_marker::RestoreMarker;
 
 const NAMESPACE: &str = "default";
 const REPLICA_GROUP: &str = "default";
@@ -130,10 +135,7 @@ async fn create_tls_secret(client: &Client, name: &str) {
 
 async fn create_kanidm(client: &Client, name: &str, replicas: i32) -> Kanidm {
     create_tls_secret(client, name).await;
-    let image = format!(
-        "kanidm/server:{}",
-        get_dependency_version().expect("Kanidm dependency version")
-    );
+    let image = kanidm_image();
     let spec = serde_json::from_value(json!({
         "domain": "idm.example.com",
         "image": image,
@@ -694,7 +696,9 @@ async fn restore_completed_implies_ha_topology_and_replication_ready() {
     let pvc_api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), NAMESPACE);
     let secondary_pvc = pvc_name(name, 1);
     let old_secondary_uid = pvc_api.get(&secondary_pvc).await.unwrap().uid().unwrap();
+    let marker = RestoreMarker::create(name).await;
     let backup_name = trigger_backup(&client, name).await;
+    marker.delete(name).await;
 
     let restore_name = format!("{name}-restore");
     let restore_api = Api::<KanidmRestore>::namespaced(client.clone(), NAMESPACE);
@@ -728,6 +732,7 @@ async fn restore_completed_implies_ha_topology_and_replication_ready() {
     assert!(target.annotations().get(RESTORE_ANNOTATION).is_none());
 
     wait_replication_success(&client, name, 2).await;
+    marker.assert_restored(name).await;
 }
 
 const MINIO_ENDPOINT: &str = "https://minio.default.svc:9000";
@@ -1057,7 +1062,9 @@ async fn restore_remote_ha_round_trip() {
     let secondary_pvc = pvc_name(name, 1);
     let old_secondary_uid = pvc_api.get(&secondary_pvc).await.unwrap().uid().unwrap();
 
+    let marker = RestoreMarker::create(name).await;
     let backup_name = trigger_backup(&client, name).await;
+    marker.delete(name).await;
     let kanidm_uid = kanidm.uid().unwrap();
     let domain = kanidm.spec.domain.clone();
 
@@ -1125,6 +1132,7 @@ async fn restore_remote_ha_round_trip() {
     );
 
     wait_replication_success(&client, name, 2).await;
+    marker.assert_restored(name).await;
 
     let backup_api = Api::<KanidmBackup>::namespaced(client.clone(), NAMESPACE);
     backup_api

@@ -150,8 +150,14 @@ pub async fn run(operation_doc_path: &str) -> Result<(), i32> {
         return Ok(());
     }
 
-    download_and_verify_payload_streaming(&bucket, &manifest, &op.output_path, op.max_retries)
-        .await?;
+    download_and_verify_payload_streaming(
+        &bucket,
+        &manifest,
+        &op.output_path,
+        op.output_group,
+        op.max_retries,
+    )
+    .await?;
 
     info!(output = %op.output_path, "payload downloaded and verified");
 
@@ -272,6 +278,7 @@ async fn download_and_verify_payload_streaming(
     bucket: &Bucket,
     manifest: &KanidmBackupManifest,
     output_path: &str,
+    output_group: Option<u32>,
     max_retries: u32,
 ) -> Result<(), i32> {
     let payload_key = &manifest.payload.key;
@@ -293,7 +300,9 @@ async fn download_and_verify_payload_streaming(
             tokio::time::sleep(backoff).await;
         }
 
-        match download_payload_to_file(bucket, payload_key, output_path, manifest).await {
+        match download_payload_to_file(bucket, payload_key, output_path, output_group, manifest)
+            .await
+        {
             Ok(()) => {
                 let actual_checksum = checksum::compute_sha256(Path::new(output_path))
                     .await
@@ -328,9 +337,17 @@ async fn download_and_verify_payload_streaming(
 }
 
 /// Create or truncate an output file without ever writing decrypted bytes with
-/// group/other read permissions. Explicitly tighten permissions on existing
-/// files, because `mode(0o600)` affects newly created files only.
-async fn private_output_file(output_path: &str) -> Result<tokio::fs::File, String> {
+/// other read permissions. Explicitly set permissions on existing files, because
+/// `mode(0o600)` affects newly created files only.
+///
+/// Without `output_group` the file is owner-only (0600). With it, the file is given that
+/// group before any byte is written and made readable by it (0640): the job that consumes
+/// the payload may run as another user (the database restore job runs as the server
+/// image's user) and only shares this group with the job that downloads it.
+async fn private_output_file(
+    output_path: &str,
+    output_group: Option<u32>,
+) -> Result<tokio::fs::File, String> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -341,9 +358,20 @@ async fn private_output_file(output_path: &str) -> Result<tokio::fs::File, Strin
         .await
         .map_err(|e| format!("failed to open private output file: {e}"))?;
     #[cfg(unix)]
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(|e| format!("failed to protect output file: {e}"))?;
+    {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| format!("failed to protect output file: {e}"))?;
+        if let Some(gid) = output_group {
+            std::os::unix::fs::fchown(&file, None, Some(gid))
+                .map_err(|e| format!("failed to give output file to group {gid}: {e}"))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o640))
+                .await
+                .map_err(|e| format!("failed to share output file with group {gid}: {e}"))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = output_group;
     Ok(file)
 }
 
@@ -351,9 +379,10 @@ async fn download_payload_to_file(
     bucket: &Bucket,
     payload_key: &str,
     output_path: &str,
+    output_group: Option<u32>,
     manifest: &KanidmBackupManifest,
 ) -> Result<(), String> {
-    let mut file = private_output_file(output_path).await?;
+    let mut file = private_output_file(output_path, output_group).await?;
 
     let response = bucket
         .get_object(payload_key)
@@ -461,7 +490,7 @@ mod tests {
         let path = directory.path().join("source-payload.json.gz");
         let name = path.to_str().unwrap();
 
-        let mut first = private_output_file(name).await.unwrap();
+        let mut first = private_output_file(name, None).await.unwrap();
         first.write_all(b"secret").await.unwrap();
         first.flush().await.unwrap();
         drop(first);
@@ -472,11 +501,50 @@ mod tests {
 
         // An old restore can leave a file with the historical 0644 mode.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let second = private_output_file(name).await.unwrap();
+        let second = private_output_file(name, None).await.unwrap();
         assert_eq!(
             second.metadata().await.unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decrypted_output_is_shared_only_with_the_output_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("source-payload.json.gz");
+        let name = path.to_str().unwrap();
+        // The process's own group is always one it may give its files to.
+        let gid = std::fs::metadata(directory.path()).unwrap().gid();
+
+        // An old restore can leave a file readable by everyone.
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut file = private_output_file(name, Some(gid)).await.unwrap();
+        file.write_all(b"secret").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        assert_eq!(metadata.gid(), gid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_group_the_process_can_not_use_is_an_error() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempdir().unwrap();
+        // A process can not give a file to a group it is not in, unless it runs as root.
+        if std::fs::metadata(directory.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let path = directory.path().join("source-payload.json.gz");
+        let result = private_output_file(path.to_str().unwrap(), Some(u32::MAX - 1)).await;
+        assert!(result.is_err());
     }
 
     #[test]

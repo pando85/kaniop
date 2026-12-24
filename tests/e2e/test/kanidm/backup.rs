@@ -1,5 +1,6 @@
 use serial_test::serial;
 
+use super::restore_marker::RestoreMarker;
 use super::{
     DEFAULT_REPLICA_GROUP_NAME, KANIDM_DEFAULT_SPEC_JSON, MINIO_BUCKET, MINIO_CA_CM,
     MINIO_CREDS_INVALID_SECRET, MINIO_CREDS_LIMITED_SECRET, MINIO_CREDS_SECRET, MINIO_ENDPOINT,
@@ -508,7 +509,9 @@ e2e_test!(
         let kanidm_uid = kanidm.uid().unwrap();
         let image = kanidm.spec.image.clone();
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = super::restore::trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let restore = KanidmRestore::new(
@@ -564,6 +567,7 @@ e2e_test!(
             "safety_backup_ref must be persisted across a restart during SafetyBackup"
         );
         assert!(final_status.database_mutation_started);
+        marker.assert_restored(name).await;
 
         cleanup_test_resources(&s.client, name, &repo_name).await;
     }
@@ -669,7 +673,9 @@ e2e_test!(
         let kanidm_uid = kanidm.uid().unwrap();
         let image = kanidm.spec.image.clone();
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = super::restore::trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let mut restore = KanidmRestore::new(
@@ -730,6 +736,7 @@ e2e_test!(
         let final_restore = restore_api.get(&restore_name).await.unwrap();
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
+        marker.assert_restored(name).await;
         assert!(
             status
                 .conditions
@@ -777,6 +784,7 @@ e2e_test!(
             .map(|v| v.image_tag.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s.client, name).await;
 
         // Hold normal Kanidm reconciliation while the upload Job mounts the
@@ -842,6 +850,7 @@ e2e_test!(
         super::scale_statefulset_and_wait(&s.client, &sts_name, 1).await;
 
         test_wait_for(s.kanidm_api.clone(), name, is_kanidm("Available")).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let restore = KanidmRestore::new(
@@ -893,6 +902,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
         assert!(status.safety_backup_ref.is_some());
 
         cleanup_test_resources(&s.client, name, &repo_name).await;
@@ -942,6 +952,7 @@ e2e_test!(
             .map(|version| version.image_tag.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let marker = RestoreMarker::create(source_name).await;
         let backup_name = trigger_backup_on_primary(&source.client, source_name).await;
         source
             .kanidm_api
@@ -1112,6 +1123,7 @@ e2e_test!(
         let completed = restore_api.get(&restore_name).await.unwrap();
         let status = completed.status.unwrap();
         assert!(status.database_mutation_started);
+        marker.assert_restored(target_name).await;
         assert!(status.conditions.iter().any(|condition| {
             condition.type_ == "DisasterRecoveryOverride" && condition.status == "True"
         }));
@@ -1144,7 +1156,9 @@ e2e_test!(
         let kanidm_uid = kanidm.uid().unwrap();
         let image = kanidm.spec.image.clone();
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = super::restore::trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let mut restore = KanidmRestore::new(
@@ -1222,6 +1236,7 @@ e2e_test!(
         let final_restore = restore_api.get(&restore_name).await.unwrap();
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
+        marker.assert_restored(name).await;
 
         wait_for_operator_and_webhook_ready(&s.client).await;
         cleanup_test_resources(&s.client, name, &format!("{name}-unused")).await;
@@ -2493,6 +2508,7 @@ e2e_test!(
             .map(|v| v.image_tag.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s.client, name).await;
 
         let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
@@ -2578,6 +2594,7 @@ e2e_test!(
             .unwrap();
 
         test_wait_for(s.kanidm_api.clone(), name, is_kanidm("Available")).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let restore = KanidmRestore::new(
@@ -2620,6 +2637,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
         assert!(status.safety_backup_ref.is_some());
 
         cleanup_test_resources(&s.client, name, &repo_name).await;
@@ -2675,6 +2693,7 @@ e2e_test!(
             .map(|v| v.image_tag.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s.client, name).await;
 
         let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
@@ -2922,6 +2941,7 @@ e2e_test!(
                 .unwrap();
 
             test_wait_for(s.kanidm_api.clone(), name, is_kanidm("Available")).await;
+            marker.delete(name).await;
 
             let restore_name = format!("{name}-restore");
             let restore = KanidmRestore::new(
@@ -2964,6 +2984,7 @@ e2e_test!(
             let status = final_restore.status.unwrap();
             assert_eq!(status.phase, KanidmRestorePhase::Completed);
             assert!(status.database_mutation_started);
+            marker.assert_restored(name).await;
 
             eprintln!(
                 "providerManaged SSE upload succeeded: MinIO accepted the x-amz-server-side-encryption header. Full roundtrip completed."

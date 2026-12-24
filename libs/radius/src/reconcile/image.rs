@@ -2,10 +2,15 @@
 //!
 //! A Kanidm server image digest is NOT a RADIUS image digest. The only safe
 //! automatic derivation is the same pinned release tag from a Docker Hub
-//! kanidm/server image. For nonstandard registries, moving tags and digest-only
-//! references, the user must pin an explicit RADIUS image.
+//! kanidm/server image, or from an official ghcr.io/pando85/kubidmd image (its
+//! drop-in fork Kubidm, paired with ghcr.io/pando85/radius). For nonstandard
+//! registries, moving tags and digest-only references, the user must pin an
+//! explicit RADIUS image.
 
-use kaniop_operator::version::is_version_compatible;
+use kaniop_operator::version::{
+    KUBIDM_RADIUS_REPOSITORY, KUBIDM_SERVER_REPOSITORY, is_kubidm_version_compatible,
+    is_version_compatible,
+};
 use thiserror::Error;
 
 /// Numeric user of the `radiusd` account in the verified image. Kubelet cannot
@@ -65,8 +70,8 @@ pub fn resolve_radius_image(
         return Ok(image.to_string());
     }
 
-    // Infer only stable official Docker Hub releases within the shared
-    // Kanidm compatibility policy, without a RADIUS-specific version floor.
+    // Infer only stable official releases within the shared compatibility
+    // policy of their distribution, without a RADIUS-specific version floor.
     let mut parts = kanidm_image.rsplitn(2, ':');
     let tag = parts
         .next()
@@ -74,16 +79,18 @@ pub fn resolve_radius_image(
     let name = parts
         .next()
         .ok_or(RadiusImageError::ExplicitImageRequired)?;
-    if !matches!(
-        name,
-        "kanidm/server" | "docker.io/kanidm/server" | "index.docker.io/kanidm/server"
-    ) || stable_release(tag).is_none()
-        || !is_version_compatible(tag)
-    {
+    let (radius_repository, compatible): (&str, fn(&str) -> bool) = match name {
+        "kanidm/server" | "docker.io/kanidm/server" | "index.docker.io/kanidm/server" => {
+            ("kanidm/radius", is_version_compatible)
+        }
+        KUBIDM_SERVER_REPOSITORY => (KUBIDM_RADIUS_REPOSITORY, is_kubidm_version_compatible),
+        _ => return Err(RadiusImageError::ExplicitImageRequired),
+    };
+    if stable_release(tag).is_none() || !compatible(tag) {
         return Err(RadiusImageError::ExplicitImageRequired);
     }
 
-    Ok(format!("kanidm/radius:{tag}"))
+    Ok(format!("{radius_repository}:{tag}"))
 }
 
 #[cfg(test)]
@@ -157,6 +164,42 @@ mod tests {
             assert_eq!(
                 resolve_radius_image(&format!("kanidm/server:{tag}"), None),
                 Err(RadiusImageError::ExplicitImageRequired)
+            );
+        }
+    }
+
+    #[test]
+    fn maps_official_kubidm_release_tag_within_kubidm_policy() {
+        use kaniop_operator::version::KANIDM_CLIENT_VERSION;
+
+        let (major, minor, _) =
+            stable_release(KANIDM_CLIENT_VERSION).expect("stable locked Kanidm version");
+        for tag in [
+            KANIDM_CLIENT_VERSION.to_string(),
+            format!("{major}.{}.0", minor + 1),
+            format!("{major}.{}.7", minor + 1),
+        ] {
+            assert_eq!(
+                resolve_radius_image(&format!("ghcr.io/pando85/kubidmd:{tag}"), None),
+                Ok(format!("ghcr.io/pando85/radius:{tag}"))
+            );
+        }
+        for image in [
+            format!("ghcr.io/pando85/kubidmd:{major}.{}.0", minor + 2),
+            format!("ghcr.io/pando85/kubidmd:{}.0.0", major + 1),
+            "ghcr.io/pando85/kubidmd:devel".to_string(),
+            "ghcr.io/pando85/kubidmd:latest".to_string(),
+            "ghcr.io/pando85/kubidmd:1.13".to_string(),
+            "ghcr.io/pando85/kubidmd:1.13.0-dev".to_string(),
+            "ghcr.io/pando85/kubidmd:1.13.0@sha256:deadbeef".to_string(),
+            "ghcr.io/pando85/kubidmd@sha256:deadbeef".to_string(),
+            "ghcr.io/pando85/kubidmd".to_string(),
+            "example.com/pando85/kubidmd:1.13.0".to_string(),
+        ] {
+            assert_eq!(
+                resolve_radius_image(&image, None),
+                Err(RadiusImageError::ExplicitImageRequired),
+                "{image}"
             );
         }
     }

@@ -50,8 +50,11 @@ pub struct KanidmRadiusServerSpec {
     pub kanidm_ref: KanidmRef,
 
     /// Optional RADIUS component image override, independent from the Kanidm
-    /// server image. Required if the Kanidm image uses a digest or an unknown
-    /// registry. Do not inherit the server image digest.
+    /// server image. Defaults to `kanidm/radius:<version>` for a pinned
+    /// `kanidm/server:<version>` image, or `ghcr.io/pando85/radius:<version>` for a
+    /// pinned `ghcr.io/pando85/kubidmd:<version>` image. Required if the Kanidm image
+    /// uses a digest, a moving tag or an unknown registry. Do not inherit the
+    /// server image digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 

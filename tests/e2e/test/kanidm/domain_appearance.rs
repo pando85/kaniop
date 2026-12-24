@@ -1,5 +1,5 @@
 use super::{is_kanidm, is_kanidm_false, setup, wait_for};
-use crate::kanidm::get_dependency_version;
+use crate::kanidm::kanidm_image;
 use crate::test::init_crypto_provider;
 
 use std::sync::LazyLock;
@@ -12,7 +12,7 @@ const DEFAULT_REPLICA_GROUP_NAME: &str = "default";
 static KANIDM_DEFAULT_SPEC_JSON: LazyLock<serde_json::Value> = LazyLock::new(|| {
     json!({
         "domain": "idm.example.com",
-        "image": format!("kanidm/server:{}", get_dependency_version().unwrap()),
+        "image": kanidm_image(),
         "replicaGroups": [{"name": DEFAULT_REPLICA_GROUP_NAME, "replicas": 1}],
     })
 });

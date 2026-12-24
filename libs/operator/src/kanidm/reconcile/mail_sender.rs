@@ -726,7 +726,8 @@ schedule = {schedule}
     })
 }
 
-// Follow Kanidm's Docker Hub release convention: server:<tag> -> tools:<tag>.
+// Follow Kanidm's Docker Hub release convention: server:<tag> -> tools:<tag>, and
+// Kubidm's GHCR one: kubidmd:<tag> -> kubidm-tools:<tag>.
 // Image digests identify individual artifacts and must never be carried from
 // the server image into the separate tools image. The explicit mailSender.image
 // always takes precedence over this default.
@@ -741,7 +742,12 @@ fn default_mail_sender_image(server_image: &str) -> Result<String> {
         }
     };
 
-    Ok(format!("kanidm/tools:{tag}"))
+    let tools_repository = if crate::version::is_kubidm_image(server_image) {
+        crate::version::KUBIDM_TOOLS_REPOSITORY
+    } else {
+        "kanidm/tools"
+    };
+    Ok(format!("{tools_repository}:{tag}"))
 }
 
 /// Default only missing container fields, preserving explicit overrides and pod-level
@@ -2207,8 +2213,31 @@ mod tests {
     }
 
     #[test]
+    fn default_mail_sender_image_uses_kubidm_tools_for_kubidm_server() {
+        for (server, expected) in [
+            (
+                "ghcr.io/pando85/kubidmd:1.13.0",
+                "ghcr.io/pando85/kubidm-tools:1.13.0",
+            ),
+            (
+                "ghcr.io/pando85/kubidmd:devel@sha256:deadbeef",
+                "ghcr.io/pando85/kubidm-tools:devel",
+            ),
+            (
+                "ghcr.io/pando85/kubidmd",
+                "ghcr.io/pando85/kubidm-tools:latest",
+            ),
+            // Unknown registries keep the upstream default.
+            ("ghcr.io/kanidm/server:1.12.4", "kanidm/tools:1.12.4"),
+        ] {
+            assert_eq!(default_mail_sender_image(server).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn digest_only_server_image_requires_explicit_mail_sender_image() {
         assert!(default_mail_sender_image("kanidm/server@sha256:deadbeef").is_err());
+        assert!(default_mail_sender_image("ghcr.io/pando85/kubidmd@sha256:deadbeef").is_err());
     }
 
     #[test]
