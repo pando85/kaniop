@@ -238,7 +238,10 @@ spec:
     # # When neither is set, the pods use an
     # # [EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) volume.
     # #
-    # # The API rejects adding, changing, or removing this field for an existing group.
+    # # The PVC storage size (`volumeClaimTemplate.spec.resources.requests.storage`) can be
+    # # increased to expand the underlying PVCs, provided the storage class supports volume
+    # # expansion. Other storage fields (type, storage class, access modes, etc.) are immutable
+    # # for existing groups and enforced by Kubernetes at the StatefulSet level.
     # # Choose storage when adding a new group. Reusing an old group name can reuse
     # # retained PVCs and is not a supported migration method.
     # #
@@ -408,7 +411,10 @@ spec:
   # # 2. ephemeral
   # # 3. volumeClaimTemplate
   # #
-  # # The API rejects adding, changing, or removing this field after creating the Kanidm resource.
+  # # The PVC storage size (`volumeClaimTemplate.spec.resources.requests.storage`) can be
+  # # increased to expand the underlying PVCs, provided the storage class supports volume
+  # # expansion. Other storage fields (type, storage class, access modes, etc.) are immutable
+  # # after creation and enforced by Kubernetes at the StatefulSet level.
   # storage:
   #   # Defines the PVC spec to be used by the Kanidm StatefulSets. The easiest way to use a volume
   #   # that cannot be automatically provisioned is to use a label selector alongside manually
