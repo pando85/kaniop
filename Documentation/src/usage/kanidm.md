@@ -163,6 +163,9 @@ to the 1Gi `standard` volume from `spec.storage`. The PVC storage size
 the underlying PVCs, provided the storage class supports volume expansion. This allows
 GitOps workflows to reflect PVC resizing without creating permanent drift.
 
+Storage decreases are not supported because PVCs cannot be shrunk. Attempts to decrease
+the storage size will be rejected by the operator with a clear error message.
+
 Other storage fields (type, storage class, access modes, etc.) are immutable after
 creation and enforced by Kubernetes at the StatefulSet level. Attempts to change these
 fields will be rejected when the operator applies the StatefulSet update. Groups are
