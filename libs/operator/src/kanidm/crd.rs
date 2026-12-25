@@ -50,13 +50,6 @@ use serde::{Deserialize, Serialize};
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
     derive = "Default"
 )]
-// Check storage at the parent so CEL also sees changes in field presence.
-#[cfg_attr(feature = "schemars", schemars(extend("x-kubernetes-validations" = [
-    {
-        "message": "spec.storage is immutable after creation.",
-        "rule": "has(self.storage) == has(oldSelf.storage) && (!has(self.storage) || self.storage == oldSelf.storage)"
-    }
-])))]
 #[serde(rename_all = "camelCase")]
 pub struct KanidmSpec {
     /// The DNS domain name of the server. This is used in a number of security-critical
@@ -96,10 +89,6 @@ pub struct KanidmSpec {
         {
             "message": "At least one ReplicaGroup is required",
             "rule": "self.size() > 0"
-        },
-        {
-            "message": "Storage is immutable for existing replica groups.",
-            "rule": "self.all(group, oldSelf.all(oldGroup, group.name != oldGroup.name || (has(group.storage) == has(oldGroup.storage) && (!has(group.storage) || group.storage == oldGroup.storage))))"
         }
     ]))]
     // Bound the list for CEL cost estimation. Compare groups by name without changing
@@ -205,7 +194,10 @@ pub struct KanidmSpec {
     ///  2. ephemeral
     ///  3. volumeClaimTemplate
     ///
-    /// The API rejects adding, changing, or removing this field after creating the Kanidm resource.
+    /// The PVC storage size (`volumeClaimTemplate.spec.resources.requests.storage`) can be
+    /// increased to expand the underlying PVCs, provided the storage class supports volume
+    /// expansion. Other storage fields (type, storage class, access modes, etc.) are immutable
+    /// after creation and enforced by Kubernetes at the StatefulSet level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<KanidmStorage>,
 
@@ -695,7 +687,10 @@ pub struct ReplicaGroup {
     /// When neither is set, the pods use an
     /// [EmptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) volume.
     ///
-    /// The API rejects adding, changing, or removing this field for an existing group.
+    /// The PVC storage size (`volumeClaimTemplate.spec.resources.requests.storage`) can be
+    /// increased to expand the underlying PVCs, provided the storage class supports volume
+    /// expansion. Other storage fields (type, storage class, access modes, etc.) are immutable
+    /// for existing groups and enforced by Kubernetes at the StatefulSet level.
     /// Choose storage when adding a new group. Reusing an old group name can reuse
     /// retained PVCs and is not a supported migration method.
     ///

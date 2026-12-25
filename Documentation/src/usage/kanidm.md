@@ -158,10 +158,15 @@ spec:
 ```
 
 In this example `site-a` uses the 10Gi `fast` volume, while `site-b` falls back
-to the 1Gi `standard` volume from `spec.storage`. The API rejects additions,
-changes, and removals to `spec.storage` after creating the Kanidm resource, and
-likewise to `storage` for any existing replica group. Groups are matched by name,
-so reordering them and editing unrelated fields is allowed.
+to the 1Gi `standard` volume from `spec.storage`. The PVC storage size
+(`volumeClaimTemplate.spec.resources.requests.storage`) can be increased to expand
+the underlying PVCs, provided the storage class supports volume expansion. This allows
+GitOps workflows to reflect PVC resizing without creating permanent drift.
+
+Other storage fields (type, storage class, access modes, etc.) are immutable after
+creation and enforced by Kubernetes at the StatefulSet level. Attempts to change these
+fields will be rejected when the operator applies the StatefulSet update. Groups are
+matched by name, so reordering them and editing unrelated fields is allowed.
 
 New replica groups can choose their own storage when they are added. When
 replication is enabled, every replica group's effective storage must use a
