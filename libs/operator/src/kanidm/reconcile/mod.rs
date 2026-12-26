@@ -19,8 +19,9 @@ use self::ingress::IngressExt;
 use self::secret::{SECRET_TYPE_LABEL, SecretExt, SecretType};
 use self::service::ServiceExt;
 use self::statefulset::{
-    StatefulSetApplyStrategy, StatefulSetExt, classify_statefulset_change,
-    preserve_defaulted_statefulset_fields,
+    StatefulSetApplyStrategy, StatefulSetExt, StorageSizeChange, VolumeClaimChange,
+    classify_statefulset_change, classify_volume_claim_change,
+    preserve_defaulted_statefulset_fields, pvc_names_for_statefulset,
 };
 use self::status::StatusExt;
 use self::status::{is_kanidm_available, is_kanidm_initialized};
@@ -51,7 +52,7 @@ use futures::stream::{self, StreamExt};
 use futures::try_join;
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::{Pod, Secret, Service};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret, Service};
 use kube::Resource;
 use kube::ResourceExt;
 use kube::api::{Api, AttachParams, Patch, PatchParams, PostParams};
@@ -612,6 +613,122 @@ async fn wait_for_statefulset_deletion(
     }
 }
 
+/// Expand PVCs for a StatefulSet when only the storage size increased.
+///
+/// Patches each PVC's `spec.resources.requests.storage` to the desired size.
+/// Returns `Ok(true)` if any PVCs were expanded, `Ok(false)` if none needed expansion.
+/// Returns an error if the storage class does not support expansion or the patch fails.
+async fn expand_pvcs(
+    client: &kube::Client,
+    namespace: &str,
+    desired: &StatefulSet,
+) -> Result<bool> {
+    let pvc_api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
+    let pvc_names = pvc_names_for_statefulset(desired);
+    let mut expanded_any = false;
+
+    for (template_name, names) in &pvc_names {
+        // Get the desired storage size from the StatefulSet's volume claim templates
+        let desired_size = desired
+            .spec
+            .as_ref()
+            .and_then(|s| s.volume_claim_templates.as_ref())
+            .and_then(|templates| {
+                templates
+                    .iter()
+                    .find(|t| t.metadata.name.as_deref() == Some(template_name))
+            })
+            .and_then(|t| t.spec.as_ref())
+            .and_then(|s| s.resources.as_ref())
+            .and_then(|r| r.requests.as_ref())
+            .and_then(|req| req.get("storage"))
+            .cloned();
+
+        let Some(desired_qty) = desired_size else {
+            continue;
+        };
+
+        for pvc_name in names {
+            let current_pvc = match pvc_api.get_opt(pvc_name).await {
+                Ok(Some(pvc)) => pvc,
+                Ok(None) => {
+                    debug!(pvc = %pvc_name, "PVC not found, skipping expansion");
+                    continue;
+                }
+                Err(e) => {
+                    return Err(Error::kube_error(
+                        "get",
+                        "PersistentVolumeClaim",
+                        namespace,
+                        pvc_name,
+                        e,
+                    ));
+                }
+            };
+
+            let current_size = current_pvc
+                .spec
+                .as_ref()
+                .and_then(|s| s.resources.as_ref())
+                .and_then(|r| r.requests.as_ref())
+                .and_then(|req| req.get("storage"))
+                .cloned();
+
+            // Skip if already at desired size
+            if current_size.as_ref() == Some(&desired_qty) {
+                continue;
+            }
+
+            info!(
+                pvc = %pvc_name,
+                namespace = %namespace,
+                current = ?current_size,
+                desired = %desired_qty.0,
+                "expanding PVC storage"
+            );
+
+            let patch = serde_json::json!({
+                "spec": {
+                    "resources": {
+                        "requests": {
+                            "storage": desired_qty.0
+                        }
+                    }
+                }
+            });
+
+            pvc_api
+                .patch(pvc_name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map_err(|e| {
+                    Error::kube_error("patch", "PersistentVolumeClaim", namespace, pvc_name, e)
+                })?;
+
+            expanded_any = true;
+        }
+    }
+
+    Ok(expanded_any)
+}
+
+/// Replace the volume claim templates in the desired StatefulSet with those from the current one.
+///
+/// Used when only the storage size changed: the StatefulSet's volumeClaimTemplates are immutable,
+/// so we keep the old templates and patch PVCs directly instead.
+fn with_current_volume_claim_templates(
+    desired: &StatefulSet,
+    current: &StatefulSet,
+) -> StatefulSet {
+    let mut result = desired.clone();
+    if let Some(result_spec) = result.spec.as_mut() {
+        result_spec.volume_claim_templates = current
+            .spec
+            .as_ref()
+            .and_then(|s| s.volume_claim_templates.clone());
+    }
+    result
+}
+
 /// Persist the writer selection before making its endpoint available. A stale
 /// reconciler cannot silently re-pin a cluster: the resourceVersion precondition
 /// makes initial selection a compare-and-set against the current CR.
@@ -822,6 +939,41 @@ async fn reconcile_statefulset(
     let cache_miss_422_error = if let Some(cached_current) = cached_current {
         let mut cached_desired = desired.clone();
         preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
+
+        // Handle PVC expansion in the cache-hit path to avoid a 422 error.
+        let volume_claim_change =
+            classify_volume_claim_change(cached_current.as_ref(), &cached_desired);
+        match &volume_claim_change {
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+                debug!(
+                    resource.name = %name,
+                    resource.namespace = %namespace,
+                    "expanding PVCs before applying StatefulSet (cache hit)"
+                );
+                if let Err(e) =
+                    expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &cached_desired).await
+                {
+                    // If PVC expansion fails, fall through to the normal apply path
+                    // which will get a 422 and trigger the live re-check.
+                    warn!(%e, "PVC expansion failed, falling through to live re-check");
+                } else {
+                    let sts_with_old_templates = with_current_volume_claim_templates(
+                        &cached_desired,
+                        cached_current.as_ref(),
+                    );
+                    return kanidm.apply(&ctx, sts_with_old_templates).await;
+                }
+            }
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+                return Err(Error::MissingData(format!(
+                    "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+                     PVCs cannot be shrunk. Revert the storage size change or create a new \
+                     StatefulSet with the desired size."
+                )));
+            }
+            VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
+        }
+
         if classify_statefulset_change(cached_current.as_ref(), &cached_desired)
             == StatefulSetApplyStrategy::Apply
         {
@@ -863,6 +1015,34 @@ async fn reconcile_statefulset(
     // must not survive into the live re-check and become the reason for a recreation.
     let mut live_desired = desired.clone();
     preserve_defaulted_statefulset_fields(&mut live_desired, &live_current);
+
+    // Handle PVC expansion: when only the storage size changed, patch PVCs directly
+    // and apply the StatefulSet with the old volumeClaimTemplates (which are immutable).
+    let volume_claim_change = classify_volume_claim_change(&live_current, &live_desired);
+    match &volume_claim_change {
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+            debug!(
+                resource.name = %name,
+                resource.namespace = %namespace,
+                "expanding PVCs before applying StatefulSet"
+            );
+            expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await?;
+            // Apply the StatefulSet with the old volumeClaimTemplates to avoid
+            // Kubernetes rejecting the immutable field change.
+            let sts_with_old_templates =
+                with_current_volume_claim_templates(&live_desired, &live_current);
+            return kanidm.apply(&ctx, sts_with_old_templates).await;
+        }
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+            return Err(Error::MissingData(format!(
+                "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+                 PVCs cannot be shrunk. Revert the storage size change or create a new \
+                 StatefulSet with the desired size."
+            )));
+        }
+        VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
+    }
+
     match classify_statefulset_change(&live_current, &live_desired) {
         StatefulSetApplyStrategy::Apply => match cache_miss_422_error {
             Some(error) => Err(error),
