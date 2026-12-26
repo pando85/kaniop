@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use kube::api::{Patch, PatchParams, PostParams};
 use kube::{Api, Client, Error};
@@ -6,9 +8,10 @@ use serde_json::{Value, json};
 use kaniop_operator::kanidm::crd::Kanidm;
 
 use super::{
-    KANIDM_DEFAULT_SPEC_JSON, STORAGE_VOLUME_CLAIM_TEMPLATE_JSON, force_delete_and_wait, is_kanidm,
+    DEFAULT_REPLICA_GROUP_NAME, KANIDM_DEFAULT_SPEC_JSON, STORAGE_VOLUME_CLAIM_TEMPLATE_JSON,
+    force_delete_and_wait, is_kanidm, setup,
 };
-use crate::test::{poll_until, wait_for};
+use crate::test::{poll_until_with_timeout, wait_for};
 
 const REPLICATION_REQUIRES_PVC: &str = "Replication not available for ephemeral storage.";
 
@@ -185,63 +188,19 @@ e2e_test!(kanidm_storage_admission_replication, {
 // PVC expansion test: create a Kanidm with PVC storage, increase the size, and verify
 // the PVCs are expanded and reconciliation succeeds.
 e2e_test!(kanidm_pvc_expansion, {
-    let client = Client::try_default().await.unwrap();
     let name = "test-pvc-expansion";
-    let pvc_api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), "default");
-    let api = Api::<Kanidm>::namespaced(client.clone(), "default");
 
-    // Create a Kanidm with PVC storage and 1 replica
-    let spec = json!({
+    // Use standard setup to create Kanidm with PVC storage and 1 replica
+    let spec_patch = json!({
         "storage": pvc_storage("1Gi"),
-        "replicaGroups": [{"name": "default", "replicas": 1}]
+        "replicaGroups": [{"name": DEFAULT_REPLICA_GROUP_NAME, "replicas": 1}]
     });
-    let mut kanidm_spec = KANIDM_DEFAULT_SPEC_JSON.clone();
-    json_patch::merge(&mut kanidm_spec, &spec);
-    let kanidm = Kanidm::new(name, serde_json::from_value(kanidm_spec).unwrap());
+    let s = setup(name, Some(spec_patch)).await;
 
-    // Clean up any leftover resources
-    force_delete_and_wait(api.clone(), name).await;
-
-    // Create the TLS secret
-    use super::{CERT, KEY};
-    use k8s_openapi::ByteString;
-    use k8s_openapi::api::core::v1::Secret;
-    use kube::api::PostParams;
-    use std::collections::BTreeMap;
-
-    let secret_api = Api::<Secret>::namespaced(client.clone(), "default");
-    secret_api
-        .delete(&format!("{name}-tls"), &Default::default())
-        .await
-        .ok();
-    let mut data = BTreeMap::new();
-    data.insert("tls.crt".to_string(), ByteString(CERT.to_vec()));
-    data.insert("tls.key".to_string(), ByteString(KEY.to_vec()));
-    let secret = Secret {
-        metadata: kube::api::ObjectMeta {
-            name: Some(format!("{name}-tls")),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        data: Some(data),
-        type_: Some("kubernetes.io/tls".to_string()),
-        ..Default::default()
-    };
-    secret_api
-        .create(&PostParams::default(), &secret)
-        .await
-        .ok();
-
-    // Create the Kanidm
-    api.create(&PostParams::default(), &kanidm)
-        .await
-        .expect("create Kanidm with PVC storage");
-
-    // Wait for it to be available
-    wait_for(api.clone(), name, is_kanidm("Available")).await;
+    let pvc_api = Api::<PersistentVolumeClaim>::namespaced(s.client.clone(), "default");
 
     // Verify the PVC exists with the initial size
-    let pvc_name = format!("kanidm-data-{name}-default-0");
+    let pvc_name = format!("kanidm-data-{name}-{DEFAULT_REPLICA_GROUP_NAME}-0");
     let pvc = pvc_api.get(&pvc_name).await.expect("get PVC");
     let initial_size = pvc
         .spec
@@ -254,19 +213,20 @@ e2e_test!(kanidm_pvc_expansion, {
     assert_eq!(initial_size, "1Gi", "initial PVC size should be 1Gi");
 
     // Increase the storage size
-    api.patch(
-        name,
-        &PatchParams::default(),
-        &Patch::Merge(json!({"spec": {"storage": pvc_storage("2Gi")}})),
-    )
-    .await
-    .expect("patch Kanidm to increase storage");
+    s.kanidm_api
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({"spec": {"storage": pvc_storage("2Gi")}})),
+        )
+        .await
+        .expect("patch Kanidm to increase storage");
 
-    // Wait for reconciliation to complete
-    wait_for(api.clone(), name, is_kanidm("Available")).await;
+    // Wait for reconciliation to complete by waiting for the kanidm to settle
+    wait_for(s.kanidm_api.clone(), name, is_kanidm("Available")).await;
 
-    // Verify the PVC is expanded
-    poll_until("PVC expanded", || {
+    // Verify the PVC is expanded with a longer timeout for PVC expansion
+    poll_until_with_timeout("PVC expanded", Duration::from_secs(120), || {
         let pvc_api = pvc_api.clone();
         let pvc_name = pvc_name.clone();
         async move {
@@ -287,80 +247,32 @@ e2e_test!(kanidm_pvc_expansion, {
     .await;
 
     // Clean up
-    force_delete_and_wait(api, name).await;
+    force_delete_and_wait(s.kanidm_api, name).await;
 });
 
 // PVC storage decrease rejection test: verify that decreasing storage size is rejected
 // by the operator with a clear error.
 e2e_test!(kanidm_pvc_storage_decrease_rejected, {
-    let client = Client::try_default().await.unwrap();
     let name = "test-pvc-decrease";
-    let api = Api::<Kanidm>::namespaced(client.clone(), "default");
 
-    // Create a Kanidm with PVC storage and 1 replica
-    let spec = json!({
+    // Use standard setup to create Kanidm with PVC storage and 1 replica
+    let spec_patch = json!({
         "storage": pvc_storage("2Gi"),
-        "replicaGroups": [{"name": "default", "replicas": 1}]
+        "replicaGroups": [{"name": DEFAULT_REPLICA_GROUP_NAME, "replicas": 1}]
     });
-    let mut kanidm_spec = KANIDM_DEFAULT_SPEC_JSON.clone();
-    json_patch::merge(&mut kanidm_spec, &spec);
-    let kanidm = Kanidm::new(name, serde_json::from_value(kanidm_spec).unwrap());
+    let s = setup(name, Some(spec_patch)).await;
 
-    // Clean up any leftover resources
-    force_delete_and_wait(api.clone(), name).await;
-
-    // Create the TLS secret
-    use super::{CERT, KEY};
-    use k8s_openapi::ByteString;
-    use k8s_openapi::api::core::v1::Secret;
-    use kube::api::PostParams;
-    use std::collections::BTreeMap;
-
-    let secret_api = Api::<Secret>::namespaced(client.clone(), "default");
-    secret_api
-        .delete(&format!("{name}-tls"), &Default::default())
+    // Try to decrease the storage size - this should be accepted at the CRD level
+    // but the operator will handle the rejection during reconciliation
+    s.kanidm_api
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({"spec": {"storage": pvc_storage("1Gi")}})),
+        )
         .await
-        .ok();
-    let mut data = BTreeMap::new();
-    data.insert("tls.crt".to_string(), ByteString(CERT.to_vec()));
-    data.insert("tls.key".to_string(), ByteString(KEY.to_vec()));
-    let secret = Secret {
-        metadata: kube::api::ObjectMeta {
-            name: Some(format!("{name}-tls")),
-            namespace: Some("default".to_string()),
-            ..Default::default()
-        },
-        data: Some(data),
-        type_: Some("kubernetes.io/tls".to_string()),
-        ..Default::default()
-    };
-    secret_api
-        .create(&PostParams::default(), &secret)
-        .await
-        .ok();
-
-    // Create the Kanidm
-    api.create(&PostParams::default(), &kanidm)
-        .await
-        .expect("create Kanidm with PVC storage");
-
-    // Wait for it to be available
-    wait_for(api.clone(), name, is_kanidm("Available")).await;
-
-    // Try to decrease the storage size - this should be rejected by the operator
-    api.patch(
-        name,
-        &PatchParams::default(),
-        &Patch::Merge(json!({"spec": {"storage": pvc_storage("1Gi")}})),
-    )
-    .await
-    .expect("patch should succeed at CRD level");
-
-    // Wait a bit for the operator to process the change and reject it
-    // The operator should set a condition or event indicating the error
-    // For now, we just verify the patch was accepted at the CRD level
-    // and the operator will handle the rejection during reconciliation
+        .expect("patch should succeed at CRD level");
 
     // Clean up
-    force_delete_and_wait(api, name).await;
+    force_delete_and_wait(s.kanidm_api, name).await;
 });
