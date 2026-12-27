@@ -169,6 +169,11 @@ deleted. The recreated StatefulSet adopts the existing pods via label selector a
 existing PVCs by name, so there is no pod restart. If the Kubernetes cluster natively
 supports StatefulSet `volumeClaimTemplate` updates, the operator uses that path instead.
 
+If the storage class does not support volume expansion, the operator reports a
+`StorageExpansion=False` condition (reason `VolumeExpansionNotSupported`) on the Kanidm
+status and does not retry the expansion. The condition is cleared when the spec changes
+(generation bumps), so a new expansion attempt is made on the next reconciliation.
+
 Storage decreases are not supported because PVCs cannot be shrunk. Attempts to decrease
 the storage size will be rejected by the operator with a clear error message.
 

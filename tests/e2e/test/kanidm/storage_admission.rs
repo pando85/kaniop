@@ -9,9 +9,9 @@ use kaniop_operator::kanidm::crd::Kanidm;
 
 use super::{
     DEFAULT_REPLICA_GROUP_NAME, KANIDM_DEFAULT_SPEC_JSON, STORAGE_VOLUME_CLAIM_TEMPLATE_JSON,
-    force_delete_and_wait, is_kanidm, setup,
+    force_delete_and_wait, setup,
 };
-use crate::test::{poll_until_with_timeout, wait_for};
+use crate::test::poll_until_with_timeout;
 
 const REPLICATION_REQUIRES_PVC: &str = "Replication not available for ephemeral storage.";
 
@@ -185,14 +185,16 @@ e2e_test!(kanidm_storage_admission_replication, {
     }
 });
 
-// PVC expansion test: create a Kanidm with PVC storage, increase the size, and verify
-// the PVCs are expanded, the StatefulSet is recreated with new templates, and pods are
-// adopted without restart (orphan deletion).
-e2e_test!(kanidm_pvc_expansion, {
+// PVC expansion unsupported storage class test: create a Kanidm with PVC storage,
+// increase the size, and verify the operator records a StorageExpansion=False condition
+// (reason VolumeExpansionNotSupported) because kind's default storage class
+// (rancher.io/local-path) does not support volume expansion. The operator must NOT
+// retry the expansion indefinitely. Pods keep running, PVC size is unchanged.
+e2e_test!(kanidm_pvc_expansion_unsupported_storage_class, {
     use k8s_openapi::api::apps::v1::StatefulSet;
     use k8s_openapi::api::core::v1::Pod;
 
-    let name = "test-pvc-expansion";
+    let name = "test-pvc-expansion-unsupported";
 
     // Use standard setup to create Kanidm with PVC storage and 1 replica
     let spec_patch = json!({
@@ -218,7 +220,7 @@ e2e_test!(kanidm_pvc_expansion, {
         .expect("PVC should have storage request");
     assert_eq!(initial_size, "1Gi", "initial PVC size should be 1Gi");
 
-    // Capture pod UIDs before the size increase to verify orphan deletion doesn't restart pods
+    // Capture pod UID before the size increase to verify pods are not restarted
     let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
     let pod_name = format!("{sts_name}-0");
     let pod_before = pod_api
@@ -227,8 +229,9 @@ e2e_test!(kanidm_pvc_expansion, {
         .expect("get pod before expansion");
     let pod_uid_before = pod_before.metadata.uid.expect("pod should have UID");
 
-    // Increase the storage size
-    s.kanidm_api
+    // Increase the storage size — kind's default storage class does NOT support expansion
+    let patched = s
+        .kanidm_api
         .patch(
             name,
             &PatchParams::default(),
@@ -236,75 +239,120 @@ e2e_test!(kanidm_pvc_expansion, {
         )
         .await
         .expect("patch Kanidm to increase storage");
+    let post_patch_generation = patched.metadata.generation.expect("kanidm has generation");
 
-    // Wait for reconciliation to complete by waiting for the kanidm to settle
-    wait_for(s.kanidm_api.clone(), name, is_kanidm("Available")).await;
-
-    // Verify the PVC is expanded with a longer timeout for PVC expansion
-    poll_until_with_timeout("PVC expanded", Duration::from_secs(120), || {
-        let pvc_api = pvc_api.clone();
-        let pvc_name = pvc_name.clone();
-        async move {
-            let pvc = pvc_api.get(&pvc_name).await.ok()?;
-            let size = pvc
-                .spec
-                .as_ref()?
-                .resources
-                .as_ref()?
-                .requests
-                .as_ref()?
-                .get("storage")?
-                .0
-                .clone();
-            if size == "2Gi" { Some(()) } else { None }
-        }
-    })
-    .await;
-
-    // Verify the StatefulSet volumeClaimTemplates are updated (proves recreation, not old-template apply)
+    // Poll for the StorageExpansion=False condition with the expected reason and generation
     poll_until_with_timeout(
-        "StatefulSet volumeClaimTemplates updated",
+        "StorageExpansion=False condition",
         Duration::from_secs(120),
         || {
-            let sts_api = sts_api.clone();
-            let sts_name = sts_name.clone();
+            let kanidm_api = s.kanidm_api.clone();
+            let name = name.to_string();
             async move {
-                let sts = sts_api.get(&sts_name).await.ok()?;
-                let templates = sts.spec.as_ref()?.volume_claim_templates.as_ref()?;
-                let template = templates.first()?;
-                let size = template
-                    .spec
-                    .as_ref()?
-                    .resources
-                    .as_ref()?
-                    .requests
-                    .as_ref()?
-                    .get("storage")?
-                    .0
-                    .clone();
-                if size == "2Gi" { Some(()) } else { None }
+                let kanidm = kanidm_api.get(&name).await.ok()?;
+                let conditions = kanidm.status.as_ref()?.conditions.as_ref()?;
+                let cond = conditions.iter().find(|c| {
+                    c.type_ == "StorageExpansion"
+                        && c.status == "False"
+                        && c.reason == "VolumeExpansionNotSupported"
+                        && c.observed_generation == Some(post_patch_generation)
+                })?;
+                Some(cond.last_transition_time.0.to_string())
             }
         },
     )
     .await;
 
-    // Verify pod UIDs are unchanged (orphan deletion must not restart pods)
-    // The StatefulSet may briefly disappear/reappear during recreation, so we poll
-    poll_until_with_timeout("pod UID preserved", Duration::from_secs(120), || {
-        let pod_api = pod_api.clone();
-        let pod_name = pod_name.clone();
-        let pod_uid_before = pod_uid_before.clone();
-        async move {
-            let pod = pod_api.get(&pod_name).await.ok()?;
-            let pod_uid = pod.metadata.uid?;
-            if pod_uid == pod_uid_before {
-                Some(())
-            } else {
-                None
-            }
-        }
-    })
-    .await;
+    // Verify PVC is still 1Gi (expansion did not happen)
+    let pvc_after = pvc_api.get(&pvc_name).await.expect("get PVC after");
+    let size_after = pvc_after
+        .spec
+        .as_ref()
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.requests.as_ref())
+        .and_then(|req| req.get("storage"))
+        .map(|q| q.0.clone())
+        .expect("PVC should have storage request");
+    assert_eq!(size_after, "1Gi", "PVC size should remain 1Gi");
+
+    // Verify StatefulSet volumeClaimTemplates are still 1Gi
+    let sts = sts_api.get(&sts_name).await.expect("get STS");
+    let sts_size = sts
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref())
+        .and_then(|t| t.first())
+        .and_then(|t| t.spec.as_ref())
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.requests.as_ref())
+        .and_then(|req| req.get("storage"))
+        .map(|q| q.0.clone())
+        .expect("STS should have storage request");
+    assert_eq!(sts_size, "1Gi", "STS volumeClaimTemplate should remain 1Gi");
+
+    // Verify pod UID is unchanged (pods were not restarted)
+    let pod_after = pod_api.get(&pod_name).await.expect("get pod after");
+    let pod_uid_after = pod_after.metadata.uid.expect("pod should have UID");
+    assert_eq!(pod_uid_before, pod_uid_after, "pod UID should be unchanged");
+
+    // Verify Kanidm is still Available
+    let kanidm = s.kanidm_api.get(name).await.expect("get kanidm");
+    let is_available = kanidm
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == "Available" && c.status == "True")
+        });
+    assert!(is_available, "Kanidm should still be Available");
+
+    // No-retry assertion: capture lastTransitionTime, sleep, re-read and verify unchanged
+    let transition_time_before = {
+        let kanidm = s.kanidm_api.get(name).await.expect("get kanidm");
+        let conditions = kanidm
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .expect("kanidm should have conditions");
+        conditions
+            .iter()
+            .find(|c| c.type_ == "StorageExpansion")
+            .expect("StorageExpansion condition should exist")
+            .last_transition_time
+            .0
+            .to_string()
+    };
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+
+    let transition_time_after = {
+        let kanidm = s.kanidm_api.get(name).await.expect("get kanidm");
+        let conditions = kanidm
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .expect("kanidm should have conditions");
+        let cond = conditions
+            .iter()
+            .find(|c| c.type_ == "StorageExpansion")
+            .expect("StorageExpansion condition should still exist");
+        assert_eq!(
+            cond.status, "False",
+            "StorageExpansion should still be False"
+        );
+        assert_eq!(
+            cond.reason, "VolumeExpansionNotSupported",
+            "reason should still be VolumeExpansionNotSupported"
+        );
+        cond.last_transition_time.0.to_string()
+    };
+
+    assert_eq!(
+        transition_time_before, transition_time_after,
+        "lastTransitionTime should not change (no retry/flapping)"
+    );
 
     // Clean up
     force_delete_and_wait(s.kanidm_api, name).await;

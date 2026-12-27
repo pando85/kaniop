@@ -198,6 +198,9 @@ pub struct KanidmSpec {
     /// increased to expand the underlying PVCs, provided the storage class supports volume
     /// expansion. The operator patches existing PVCs and recreates the StatefulSet with orphan
     /// deletion so running pods are adopted without restart. Storage decreases are rejected.
+    /// If the storage class does not support volume expansion, the operator reports a
+    /// `StorageExpansion=False` condition (reason `VolumeExpansionNotSupported`) and does not
+    /// retry until the spec changes.
     /// Other storage fields (type, storage class, access modes, etc.) are immutable after
     /// creation and enforced by Kubernetes at the StatefulSet level.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -693,6 +696,9 @@ pub struct ReplicaGroup {
     /// increased to expand the underlying PVCs, provided the storage class supports volume
     /// expansion. The operator patches existing PVCs and recreates the StatefulSet with orphan
     /// deletion so running pods are adopted without restart. Storage decreases are rejected.
+    /// If the storage class does not support volume expansion, the operator reports a
+    /// `StorageExpansion=False` condition (reason `VolumeExpansionNotSupported`) and does not
+    /// retry until the spec changes.
     /// Other storage fields (type, storage class, access modes, etc.) are immutable for existing
     /// groups and enforced by Kubernetes at the StatefulSet level.
     /// Choose storage when adding a new group. Reusing an old group name can reuse
