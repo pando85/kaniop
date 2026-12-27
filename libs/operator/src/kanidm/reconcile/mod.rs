@@ -1073,24 +1073,16 @@ fn reconcile_statefulset(
                         // The storage class does not support volume expansion.
                         // Record the failure as a condition and return Ok so the
                         // reconciler does not retry indefinitely.
-                        let pvc_names: Vec<String> = pvc_names_for_statefulset(&live_desired)
-                            .into_iter()
-                            .flat_map(|(_, names)| names)
-                            .collect();
-                        let api_message = e.to_string();
+                        let error_message = e.to_string();
                         warn!(
                             resource.name = %name,
                             resource.namespace = %namespace,
-                            ?pvc_names,
                             "PVC expansion failed: storage class does not support volume expansion"
                         );
-                        patch_storage_expansion_not_supported(
-                            &kanidm,
-                            &ctx,
-                            &pvc_names,
-                            &api_message,
-                        )
-                        .await?;
+                        let message = format!(
+                            "PVC storage expansion is not supported: the storage class must support volume expansion. {error_message}"
+                        );
+                        patch_storage_expansion_not_supported(&kanidm, &ctx, &message).await?;
                         return Ok(live_current);
                     }
                     Err(e) => return Err(e),
