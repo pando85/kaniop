@@ -163,6 +163,12 @@ to the 1Gi `standard` volume from `spec.storage`. The PVC storage size
 the underlying PVCs, provided the storage class supports volume expansion. This allows
 GitOps workflows to reflect PVC resizing without creating permanent drift.
 
+When you increase the storage size, the operator patches the existing PVCs and recreates
+the StatefulSet with orphan deletion propagation so running pods and their PVCs are not
+deleted. The recreated StatefulSet adopts the existing pods via label selector and the
+existing PVCs by name, so there is no pod restart. If the Kubernetes cluster natively
+supports StatefulSet `volumeClaimTemplate` updates, the operator uses that path instead.
+
 Storage decreases are not supported because PVCs cannot be shrunk. Attempts to decrease
 the storage size will be rejected by the operator with a clear error message.
 
