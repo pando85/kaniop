@@ -292,7 +292,7 @@ fn storage_request_quantity(pvc: &PersistentVolumeClaim) -> Option<Quantity> {
 ///
 /// Supports the common suffixes: `E`, `P`, `T`, `G`, `M`, `K` (decimal) and
 /// `Ei`, `Pi`, `Ti`, `Gi`, `Mi`, `Ki` (binary). Plain integers are bytes.
-fn quantity_to_bytes(q: &Quantity) -> Option<u128> {
+pub(super) fn quantity_to_bytes(q: &Quantity) -> Option<u128> {
     let s = &q.0;
     if s.is_empty() {
         return None;
