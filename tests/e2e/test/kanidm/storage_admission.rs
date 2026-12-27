@@ -186,8 +186,12 @@ e2e_test!(kanidm_storage_admission_replication, {
 });
 
 // PVC expansion test: create a Kanidm with PVC storage, increase the size, and verify
-// the PVCs are expanded and reconciliation succeeds.
+// the PVCs are expanded, the StatefulSet is recreated with new templates, and pods are
+// adopted without restart (orphan deletion).
 e2e_test!(kanidm_pvc_expansion, {
+    use k8s_openapi::api::apps::v1::StatefulSet;
+    use k8s_openapi::api::core::v1::Pod;
+
     let name = "test-pvc-expansion";
 
     // Use standard setup to create Kanidm with PVC storage and 1 replica
@@ -198,6 +202,8 @@ e2e_test!(kanidm_pvc_expansion, {
     let s = setup(name, Some(spec_patch)).await;
 
     let pvc_api = Api::<PersistentVolumeClaim>::namespaced(s.client.clone(), "default");
+    let sts_api = Api::<StatefulSet>::namespaced(s.client.clone(), "default");
+    let pod_api = Api::<Pod>::namespaced(s.client.clone(), "default");
 
     // Verify the PVC exists with the initial size
     let pvc_name = format!("kanidm-data-{name}-{DEFAULT_REPLICA_GROUP_NAME}-0");
@@ -211,6 +217,15 @@ e2e_test!(kanidm_pvc_expansion, {
         .map(|q| q.0.clone())
         .expect("PVC should have storage request");
     assert_eq!(initial_size, "1Gi", "initial PVC size should be 1Gi");
+
+    // Capture pod UIDs before the size increase to verify orphan deletion doesn't restart pods
+    let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
+    let pod_name = format!("{sts_name}-0");
+    let pod_before = pod_api
+        .get(&pod_name)
+        .await
+        .expect("get pod before expansion");
+    let pod_uid_before = pod_before.metadata.uid.expect("pod should have UID");
 
     // Increase the storage size
     s.kanidm_api
@@ -242,6 +257,51 @@ e2e_test!(kanidm_pvc_expansion, {
                 .0
                 .clone();
             if size == "2Gi" { Some(()) } else { None }
+        }
+    })
+    .await;
+
+    // Verify the StatefulSet volumeClaimTemplates are updated (proves recreation, not old-template apply)
+    poll_until_with_timeout(
+        "StatefulSet volumeClaimTemplates updated",
+        Duration::from_secs(120),
+        || {
+            let sts_api = sts_api.clone();
+            let sts_name = sts_name.clone();
+            async move {
+                let sts = sts_api.get(&sts_name).await.ok()?;
+                let templates = sts.spec.as_ref()?.volume_claim_templates.as_ref()?;
+                let template = templates.first()?;
+                let size = template
+                    .spec
+                    .as_ref()?
+                    .resources
+                    .as_ref()?
+                    .requests
+                    .as_ref()?
+                    .get("storage")?
+                    .0
+                    .clone();
+                if size == "2Gi" { Some(()) } else { None }
+            }
+        },
+    )
+    .await;
+
+    // Verify pod UIDs are unchanged (orphan deletion must not restart pods)
+    // The StatefulSet may briefly disappear/reappear during recreation, so we poll
+    poll_until_with_timeout("pod UID preserved", Duration::from_secs(120), || {
+        let pod_api = pod_api.clone();
+        let pod_name = pod_name.clone();
+        let pod_uid_before = pod_uid_before.clone();
+        async move {
+            let pod = pod_api.get(&pod_name).await.ok()?;
+            let pod_uid = pod.metadata.uid?;
+            if pod_uid == pod_uid_before {
+                Some(())
+            } else {
+                None
+            }
         }
     })
     .await;
