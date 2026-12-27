@@ -24,7 +24,10 @@ use self::statefulset::{
     preserve_defaulted_statefulset_fields, pvc_names_for_statefulset, quantity_to_bytes,
 };
 use self::status::StatusExt;
-use self::status::{is_kanidm_available, is_kanidm_initialized};
+use self::status::{
+    has_storage_expansion_not_supported, is_kanidm_available, is_kanidm_initialized,
+    patch_storage_expansion_not_supported,
+};
 use self::transport::resolve_backup_config;
 
 use crate::controller::context::KubeOperations;
@@ -1028,6 +1031,19 @@ fn reconcile_statefulset(
         let volume_claim_change = classify_volume_claim_change(&live_current, &live_desired);
         match &volume_claim_change {
             VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+                // If the storage class already reported that it does not support volume
+                // expansion for this generation, skip the expansion entirely. When the
+                // user edits the spec (generation bumps), the condition is dropped by
+                // generate_status_conditions and expansion is retried.
+                if has_storage_expansion_not_supported(&kanidm) {
+                    debug!(
+                        resource.name = %name,
+                        resource.namespace = %namespace,
+                        "storage expansion already reported as unsupported for this generation; skipping"
+                    );
+                    return Ok(live_current);
+                }
+
                 debug!(
                     resource.name = %name,
                     resource.namespace = %namespace,
@@ -1051,7 +1067,34 @@ fn reconcile_statefulset(
 
                 // Orphan-recreate recovery path:
                 // 1. Expand PVCs
-                expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await?;
+                match expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await {
+                    Ok(_) => {}
+                    Err(e) if is_volume_expansion_unsupported(&e) => {
+                        // The storage class does not support volume expansion.
+                        // Record the failure as a condition and return Ok so the
+                        // reconciler does not retry indefinitely.
+                        let pvc_names: Vec<String> = pvc_names_for_statefulset(&live_desired)
+                            .into_iter()
+                            .flat_map(|(_, names)| names)
+                            .collect();
+                        let api_message = e.to_string();
+                        warn!(
+                            resource.name = %name,
+                            resource.namespace = %namespace,
+                            ?pvc_names,
+                            "PVC expansion failed: storage class does not support volume expansion"
+                        );
+                        patch_storage_expansion_not_supported(
+                            &kanidm,
+                            &ctx,
+                            &pvc_names,
+                            &api_message,
+                        )
+                        .await?;
+                        return Ok(live_current);
+                    }
+                    Err(e) => return Err(e),
+                }
 
                 // 2. Validate the replacement via dry-run CREATE
                 validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
@@ -1202,9 +1245,21 @@ fn is_kube_422(error: &Error) -> bool {
     )
 }
 
+/// Return true when the error indicates that PVC volume expansion is not supported
+/// by the storage class (HTTP 403 with a message about resize support).
+fn is_volume_expansion_unsupported(error: &Error) -> bool {
+    match error {
+        Error::KubeError(_, cause) => match cause.as_ref() {
+            kube::Error::Api(ae) => ae.code == 403 && ae.message.contains("must support resize"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod statefulset_recreate_recovery_tests {
-    use super::{Error, is_kube_422};
+    use super::{Error, is_kube_422, is_volume_expansion_unsupported};
 
     fn kube_api_error(code: u16) -> Error {
         Error::KubeError(
@@ -1213,6 +1268,18 @@ mod statefulset_recreate_recovery_tests {
                 code,
                 message: "test".to_string(),
                 reason: "test".to_string(),
+                ..Default::default()
+            }))),
+        )
+    }
+
+    fn kube_api_error_with_message(code: u16, message: &str) -> Error {
+        Error::KubeError(
+            "test error".to_string(),
+            Box::new(kube::Error::Api(Box::new(kube::error::Status {
+                code,
+                message: message.to_string(),
+                reason: "Forbidden".to_string(),
                 ..Default::default()
             }))),
         )
@@ -1243,6 +1310,32 @@ mod statefulset_recreate_recovery_tests {
     fn recreate_recovery_rejects_400_and_403() {
         assert!(!is_kube_422(&kube_api_error(400)));
         assert!(!is_kube_422(&kube_api_error(403)));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_matches_ci_error_message() {
+        let msg = r#"persistentvolumeclaims "kanidm-data-test-pvc-expansion-default-0" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize"#;
+        let error = kube_api_error_with_message(403, msg);
+        assert!(is_volume_expansion_unsupported(&error));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_other_403() {
+        let error = kube_api_error_with_message(403, "some other forbidden error");
+        assert!(!is_volume_expansion_unsupported(&error));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_422_and_5xx() {
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(422)));
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(500)));
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(502)));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_non_kube_errors() {
+        let error = Error::MissingData("test".to_string());
+        assert!(!is_volume_expansion_unsupported(&error));
     }
 }
 
