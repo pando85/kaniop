@@ -276,6 +276,56 @@ pub enum VolumeClaimChange {
     OtherChange,
 }
 
+/// Routing decision for the cache-hit path of the StatefulSet reconciler.
+///
+/// Extracted as a pure helper so the decision can be unit-tested without the
+/// async Kubernetes client, reflector stores, and mock API server scaffolding
+/// that the full reconciler requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CacheHitRoute {
+    /// The storage request decreased: reject without touching Kubernetes.
+    RejectDecrease,
+    /// Apply the desired object via SSA without a live GET.
+    Apply,
+    /// Re-read the live StatefulSet and reclassify before acting.
+    ///
+    /// Used for storage expansion (which must reach the live recheck so the
+    /// native-apply attempt followed by orphan-recreate recovery runs) and
+    /// for immutable-field changes whose strategy is `Recreate` (which must
+    /// also reach the live recheck because the cache cannot be trusted for
+    /// destructive decisions).
+    LiveRecheck,
+}
+
+/// Decide how the cache-hit path should proceed given the volume-claim classification
+/// and the (separately computed) StatefulSet apply strategy.
+///
+/// Storage expansion must never take the immediate SSA apply shortcut: applying new
+/// `volumeClaimTemplates` to a live StatefulSet is rejected with HTTP 422 on clusters
+/// that don't support in-place template updates, which would mask the orphan-recreate
+/// recovery path. Expansion always routes to the live recheck so the native-apply
+/// attempt followed by orphan-recreate recovery runs.
+pub(super) fn cache_hit_route(
+    volume_claim_change: &VolumeClaimChange,
+    statefulset_strategy_apply: bool,
+) -> CacheHitRoute {
+    match volume_claim_change {
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+            CacheHitRoute::LiveRecheck
+        }
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+            CacheHitRoute::RejectDecrease
+        }
+        VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {
+            if statefulset_strategy_apply {
+                CacheHitRoute::Apply
+            } else {
+                CacheHitRoute::LiveRecheck
+            }
+        }
+    }
+}
+
 /// Extract the `resources.requests.storage` quantity from a PVC template, if present.
 fn storage_request_quantity(pvc: &PersistentVolumeClaim) -> Option<Quantity> {
     pvc.spec
@@ -2416,6 +2466,83 @@ mod tests {
         assert_eq!(
             super::classify_volume_claim_change(&current_sts, &desired_sts),
             super::VolumeClaimChange::OtherChange
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Cache-hit routing decision tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cache_hit_route_sends_expansion_to_live_recheck() {
+        // Regression guard: expansion must never take the immediate SSA apply shortcut,
+        // because applying new volumeClaimTemplates gets 422 on clusters that don't
+        // support in-place template updates, which would mask the orphan-recreate
+        // recovery path. The strategy argument is true here because templates differ
+        // (expansion implies a size difference), but the helper must ignore it.
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion),
+                true,
+            ),
+            super::CacheHitRoute::LiveRecheck
+        );
+        // And even if the strategy were somehow not Apply (defensive), expansion
+        // must still route to live recheck.
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion),
+                false,
+            ),
+            super::CacheHitRoute::LiveRecheck
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_rejects_decrease() {
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease),
+                true,
+            ),
+            super::CacheHitRoute::RejectDecrease
+        );
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease),
+                false,
+            ),
+            super::CacheHitRoute::RejectDecrease
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_applies_unchanged_or_other_with_apply_strategy() {
+        // Unchanged + Apply strategy → immediate SSA apply (no live GET needed).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::Unchanged, true),
+            super::CacheHitRoute::Apply
+        );
+        // OtherChange + Apply strategy → immediate SSA apply (Kubernetes rejects
+        // immutable field changes with 422; that's the documented behavior and
+        // matches the pre-expansion behavior).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::OtherChange, true),
+            super::CacheHitRoute::Apply
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_rechecks_when_strategy_requires_recreation() {
+        // Unchanged/OtherChange + Recreate strategy → live recheck (cache cannot
+        // be trusted for destructive decisions).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::Unchanged, false),
+            super::CacheHitRoute::LiveRecheck
+        );
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::OtherChange, false),
+            super::CacheHitRoute::LiveRecheck
         );
     }
 

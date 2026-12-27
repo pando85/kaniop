@@ -19,8 +19,8 @@ use self::ingress::IngressExt;
 use self::secret::{SECRET_TYPE_LABEL, SecretExt, SecretType};
 use self::service::ServiceExt;
 use self::statefulset::{
-    StatefulSetApplyStrategy, StatefulSetExt, StorageSizeChange, VolumeClaimChange,
-    classify_statefulset_change, classify_volume_claim_change,
+    CacheHitRoute, StatefulSetApplyStrategy, StatefulSetExt, StorageSizeChange, VolumeClaimChange,
+    cache_hit_route, classify_statefulset_change, classify_volume_claim_change,
     preserve_defaulted_statefulset_fields, pvc_names_for_statefulset, quantity_to_bytes,
 };
 use self::status::StatusExt;
@@ -952,33 +952,34 @@ async fn reconcile_statefulset(
         let mut cached_desired = desired.clone();
         preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
 
-        // Handle PVC storage changes in the cache-hit path.
+        // Route based on volume-claim classification: storage expansion must reach the live
+        // recheck (native-apply attempt followed by orphan-recreate recovery), not the immediate
+        // SSA apply shortcut. That shortcut would apply new volumeClaimTemplates and surface
+        // HTTP 422 from immutable fields on clusters that don't support in-place template
+        // updates, masking the orphan-recreate recovery path entirely.
         let volume_claim_change =
             classify_volume_claim_change(cached_current.as_ref(), &cached_desired);
-        match &volume_claim_change {
-            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
-                // Fall through to the live re-check path which handles expansion
-                // with orphan-recreate recovery when needed.
-                debug!(
-                    resource.name = %name,
-                    resource.namespace = %namespace,
-                    "storage expansion detected in cache, falling through to live re-check"
-                );
-            }
-            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+        let strategy_apply = classify_statefulset_change(cached_current.as_ref(), &cached_desired)
+            == StatefulSetApplyStrategy::Apply;
+        match cache_hit_route(&volume_claim_change, strategy_apply) {
+            CacheHitRoute::RejectDecrease => {
                 return Err(Error::MissingData(format!(
                     "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
                      PVCs cannot be shrunk. Revert the storage size change or create a new \
                      StatefulSet with the desired size."
                 )));
             }
-            VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
-        }
-
-        if classify_statefulset_change(cached_current.as_ref(), &cached_desired)
-            == StatefulSetApplyStrategy::Apply
-        {
-            return kanidm.apply(&ctx, cached_desired).await;
+            CacheHitRoute::Apply => {
+                return kanidm.apply(&ctx, cached_desired).await;
+            }
+            CacheHitRoute::LiveRecheck => {
+                debug!(
+                    resource.name = %name,
+                    resource.namespace = %namespace,
+                    ?volume_claim_change,
+                    "cache-hit path routing to live re-check"
+                );
+            }
         }
         None
     } else {
