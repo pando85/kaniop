@@ -396,11 +396,15 @@ pub fn classify_volume_claim_change(
                 let cur_qty = storage_request_quantity(cur);
                 let des_qty = storage_request_quantity(des);
 
-                // Build copies of the specs with storage zeroed out to compare the rest
-                let cur_spec_without_storage = clear_storage_request(cur);
-                let des_spec_without_storage = clear_storage_request(des);
+                // Build copies of the specs with storage zeroed out and API defaults
+                // normalized so that live-vs-generated differences do not cause
+                // spurious OtherChange classifications.
+                let mut cur_normalized = clear_storage_request(cur);
+                let mut des_normalized = clear_storage_request(des);
+                normalize_pvc_template_for_comparison(&mut cur_normalized);
+                normalize_pvc_template_for_comparison(&mut des_normalized);
 
-                if cur_spec_without_storage != des_spec_without_storage {
+                if cur_normalized != des_normalized {
                     any_other_change = true;
                 }
 
@@ -456,6 +460,22 @@ fn clear_storage_request(pvc: &PersistentVolumeClaim) -> PersistentVolumeClaim {
         }
     }
     copy
+}
+
+/// Normalize a PVC template copy so that API-server-defaulted fields do not cause
+/// spurious differences during classification.
+///
+/// * Clears `status` (live PVCs carry `phase: Pending` etc.; generated ones do not).
+/// * Clears `metadata.creation_timestamp` (set by the API server on creation).
+/// * Defaults `spec.volume_mode` to `Filesystem` when `None` (the API server defaults it).
+fn normalize_pvc_template_for_comparison(pvc: &mut PersistentVolumeClaim) {
+    pvc.status = None;
+    pvc.metadata.creation_timestamp = None;
+    if let Some(spec) = pvc.spec.as_mut() {
+        if spec.volume_mode.is_none() {
+            spec.volume_mode = Some("Filesystem".to_string());
+        }
+    }
 }
 
 /// Compute the PVC names for a StatefulSet's volume claim templates.
@@ -2321,6 +2341,81 @@ mod tests {
         assert_eq!(
             super::classify_volume_claim_change(&current, &desired),
             super::VolumeClaimChange::Unchanged
+        );
+    }
+
+    /// Build a PVC template that simulates what the API server returns for a live
+    /// StatefulSet volumeClaimTemplate: it carries `status`, `creationTimestamp`,
+    /// and other API-defaulted fields that a generated desired template lacks.
+    fn live_pvc_template_with_storage(size: &str) -> PersistentVolumeClaim {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaimStatus;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        use k8s_openapi::jiff::Timestamp;
+
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some("kanidm-data".to_string()),
+                creation_timestamp: Some(Time(Timestamp::from_second(1_700_000_000).unwrap())),
+                ..Default::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec {
+                storage_class_name: Some("standard".to_string()),
+                access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(std::collections::BTreeMap::from([(
+                        "storage".to_string(),
+                        Quantity(size.to_string()),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Pending".to_string()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn volume_claim_change_expansion_ignores_api_defaulted_fields() {
+        // A live current template with status, creationTimestamp, and no volume_mode
+        // vs a generated desired template with only the size increased must classify
+        // as StorageSizeOnly(Expansion), not OtherChange.
+        let current = sts_with_templates(vec![live_pvc_template_with_storage("1Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("5Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_decrease_ignores_api_defaulted_fields() {
+        // Analogous test for decrease: a live current template with API defaults
+        // vs a generated desired template with a smaller size must classify as
+        // StorageSizeOnly(Decrease), not OtherChange.
+        let current = sts_with_templates(vec![live_pvc_template_with_storage("5Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_other_when_real_field_differs_despite_api_defaults() {
+        // Even with API defaults normalized, a genuine non-storage field change
+        // (like storageClassName) must still classify as OtherChange.
+        let mut current = live_pvc_template_with_storage("1Gi");
+        current.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteOnce".to_string()]);
+        let mut desired = pvc_template_with_storage("1Gi");
+        desired.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteMany".to_string()]);
+        let current_sts = sts_with_templates(vec![current]);
+        let desired_sts = sts_with_templates(vec![desired]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current_sts, &desired_sts),
+            super::VolumeClaimChange::OtherChange
         );
     }
 
