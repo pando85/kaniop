@@ -45,6 +45,7 @@ use kaniop_k8s_util::resources::{get_image_tag, hash_secret_data};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::future::Future;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::{TryJoinAll, join_all, try_join_all};
@@ -933,255 +934,263 @@ async fn validate_statefulset_replacement(
     })
 }
 
-async fn reconcile_statefulset(
+fn reconcile_statefulset(
     kanidm: Arc<Kanidm>,
     ctx: Arc<Context>,
     desired: StatefulSet,
-) -> Result<StatefulSet> {
-    let namespace = kanidm.namespace().unwrap();
-    let name = desired.name_any();
-    let cached_current = ctx.stores.stateful_set_store.find(|current| {
-        current.namespace().as_deref() == Some(namespace.as_str()) && current.name_any() == name
-    });
+) -> impl Future<Output = Result<StatefulSet>> + Send {
+    Box::pin(async move {
+        let namespace = kanidm.namespace().unwrap();
+        let name = desired.name_any();
+        let cached_current = ctx.stores.stateful_set_store.find(|current| {
+            current.namespace().as_deref() == Some(namespace.as_str()) && current.name_any() == name
+        });
 
-    // On a cold reflector cache, keep the normal create/update path GET-free. If the optimistic
-    // apply fails with HTTP 422, the object may already exist with an immutable conflict that the
-    // cache has not observed yet. Only 422 errors enter the live classification/recreate recovery
-    // path; 429, 5xx, 403, and transport errors are returned immediately and non-destructively.
-    let cache_miss_422_error = if let Some(cached_current) = cached_current {
-        let mut cached_desired = desired.clone();
-        preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
+        // On a cold reflector cache, keep the normal create/update path GET-free. If the optimistic
+        // apply fails with HTTP 422, the object may already exist with an immutable conflict that the
+        // cache has not observed yet. Only 422 errors enter the live classification/recreate recovery
+        // path; 429, 5xx, 403, and transport errors are returned immediately and non-destructively.
+        let cache_miss_422_error = if let Some(cached_current) = cached_current {
+            let mut cached_desired = desired.clone();
+            preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
 
-        // Route based on volume-claim classification: storage expansion must reach the live
-        // recheck (native-apply attempt followed by orphan-recreate recovery), not the immediate
-        // SSA apply shortcut. That shortcut would apply new volumeClaimTemplates and surface
-        // HTTP 422 from immutable fields on clusters that don't support in-place template
-        // updates, masking the orphan-recreate recovery path entirely.
-        let volume_claim_change =
-            classify_volume_claim_change(cached_current.as_ref(), &cached_desired);
-        let strategy_apply = classify_statefulset_change(cached_current.as_ref(), &cached_desired)
-            == StatefulSetApplyStrategy::Apply;
-        match cache_hit_route(&volume_claim_change, strategy_apply) {
-            CacheHitRoute::RejectDecrease => {
-                return Err(Error::MissingData(format!(
-                    "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+            // Route based on volume-claim classification: storage expansion must reach the live
+            // recheck (native-apply attempt followed by orphan-recreate recovery), not the immediate
+            // SSA apply shortcut. That shortcut would apply new volumeClaimTemplates and surface
+            // HTTP 422 from immutable fields on clusters that don't support in-place template
+            // updates, masking the orphan-recreate recovery path entirely.
+            let volume_claim_change =
+                classify_volume_claim_change(cached_current.as_ref(), &cached_desired);
+            let strategy_apply =
+                classify_statefulset_change(cached_current.as_ref(), &cached_desired)
+                    == StatefulSetApplyStrategy::Apply;
+            match cache_hit_route(&volume_claim_change, strategy_apply) {
+                CacheHitRoute::RejectDecrease => {
+                    return Err(Error::MissingData(format!(
+                        "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
                      PVCs cannot be shrunk. Revert the storage size change or create a new \
                      StatefulSet with the desired size."
-                )));
+                    )));
+                }
+                CacheHitRoute::Apply => {
+                    return kanidm.apply(&ctx, cached_desired).await;
+                }
+                CacheHitRoute::LiveRecheck => {
+                    debug!(
+                        resource.name = %name,
+                        resource.namespace = %namespace,
+                        ?volume_claim_change,
+                        "cache-hit path routing to live re-check"
+                    );
+                }
             }
-            CacheHitRoute::Apply => {
-                return kanidm.apply(&ctx, cached_desired).await;
+            None
+        } else {
+            match kanidm.apply(&ctx, desired.clone()).await {
+                Ok(applied) => return Ok(applied),
+                Err(error) => {
+                    // Only HTTP 422 can indicate an immutable-field conflict that is safe to
+                    // recover from via delete/recreate. Arbitrary failures must not trigger
+                    // destruction.
+                    if is_kube_422(&error) {
+                        Some(error)
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
-            CacheHitRoute::LiveRecheck => {
+        };
+
+        // Never make a destructive decision from reflector state or an SSA error alone. Re-read the
+        // live object and classify it immediately before deletion; another actor or an earlier
+        // reconcile may already have converged the immutable fields while the cache was catching up.
+        let api = Api::<StatefulSet>::namespaced(ctx.kaniop_ctx.client.clone(), &namespace);
+        let Some(live_current) = api
+            .get_opt(&name)
+            .await
+            .map_err(|e| Error::kube_error("get", "StatefulSet", &namespace, &name, e))?
+        else {
+            return match cache_miss_422_error {
+                Some(error) => Err(error),
+                None => kanidm.apply(&ctx, desired).await,
+            };
+        };
+
+        // Start from the original desired object again. Defaults copied from a stale reflector entry
+        // must not survive into the live re-check and become the reason for a recreation.
+        let mut live_desired = desired.clone();
+        preserve_defaulted_statefulset_fields(&mut live_desired, &live_current);
+
+        // Handle PVC expansion: when only the storage size changed, try applying with the new
+        // volumeClaimTemplates first (for clusters with native support). If that fails with 422,
+        // fall back to orphan-recreate recovery: expand PVCs, delete the StatefulSet with orphan
+        // propagation (so pods and PVCs survive), then recreate it with the new templates.
+        let volume_claim_change = classify_volume_claim_change(&live_current, &live_desired);
+        match &volume_claim_change {
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
                 debug!(
                     resource.name = %name,
                     resource.namespace = %namespace,
-                    ?volume_claim_change,
-                    "cache-hit path routing to live re-check"
+                    "storage expansion detected, attempting apply with new templates"
                 );
-            }
-        }
-        None
-    } else {
-        match kanidm.apply(&ctx, desired.clone()).await {
-            Ok(applied) => return Ok(applied),
-            Err(error) => {
-                // Only HTTP 422 can indicate an immutable-field conflict that is safe to
-                // recover from via delete/recreate. Arbitrary failures must not trigger
-                // destruction.
-                if is_kube_422(&error) {
-                    Some(error)
-                } else {
-                    return Err(error);
+
+                // Try applying with the new templates first (native K8s support path)
+                match kanidm.apply(&ctx, live_desired.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(error) if is_kube_422(&error) => {
+                        // Native support not available; fall through to orphan-recreate recovery
+                        info!(
+                            resource.name = %name,
+                            resource.namespace = %namespace,
+                            "native StatefulSet volumeClaimTemplate update not supported, \
+                             using orphan-recreate recovery for storage expansion"
+                        );
+                    }
+                    Err(error) => return Err(error),
                 }
-            }
-        }
-    };
 
-    // Never make a destructive decision from reflector state or an SSA error alone. Re-read the
-    // live object and classify it immediately before deletion; another actor or an earlier
-    // reconcile may already have converged the immutable fields while the cache was catching up.
-    let api = Api::<StatefulSet>::namespaced(ctx.kaniop_ctx.client.clone(), &namespace);
-    let Some(live_current) = api
-        .get_opt(&name)
-        .await
-        .map_err(|e| Error::kube_error("get", "StatefulSet", &namespace, &name, e))?
-    else {
-        return match cache_miss_422_error {
-            Some(error) => Err(error),
-            None => kanidm.apply(&ctx, desired).await,
-        };
-    };
+                // Orphan-recreate recovery path:
+                // 1. Expand PVCs
+                expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await?;
 
-    // Start from the original desired object again. Defaults copied from a stale reflector entry
-    // must not survive into the live re-check and become the reason for a recreation.
-    let mut live_desired = desired.clone();
-    preserve_defaulted_statefulset_fields(&mut live_desired, &live_current);
+                // 2. Validate the replacement via dry-run CREATE
+                validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
 
-    // Handle PVC expansion: when only the storage size changed, try applying with the new
-    // volumeClaimTemplates first (for clusters with native support). If that fails with 422,
-    // fall back to orphan-recreate recovery: expand PVCs, delete the StatefulSet with orphan
-    // propagation (so pods and PVCs survive), then recreate it with the new templates.
-    let volume_claim_change = classify_volume_claim_change(&live_current, &live_desired);
-    match &volume_claim_change {
-        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
-            debug!(
-                resource.name = %name,
-                resource.namespace = %namespace,
-                "storage expansion detected, attempting apply with new templates"
-            );
-
-            // Try applying with the new templates first (native K8s support path)
-            match kanidm.apply(&ctx, live_desired.clone()).await {
-                Ok(result) => return Ok(result),
-                Err(error) if is_kube_422(&error) => {
-                    // Native support not available; fall through to orphan-recreate recovery
-                    info!(
-                        resource.name = %name,
-                        resource.namespace = %namespace,
-                        "native StatefulSet volumeClaimTemplate update not supported, \
-                         using orphan-recreate recovery for storage expansion"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-
-            // Orphan-recreate recovery path:
-            // 1. Expand PVCs
-            expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await?;
-
-            // 2. Validate the replacement via dry-run CREATE
-            validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
-
-            // 3. Re-read and reclassify immediately before destruction
-            let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
-                Error::kube_error(
-                    "re-read before deletion",
-                    "StatefulSet",
-                    &namespace,
-                    &name,
-                    e,
-                )
-            })?
-            else {
-                // StatefulSet gone; just apply desired
-                return kanidm.apply(&ctx, live_desired).await;
-            };
-
-            let mut latest_desired = live_desired.clone();
-            preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
-
-            // 4. Re-classify; if no longer StorageSizeOnly(Expansion), just apply normally
-            let latest_change = classify_volume_claim_change(&latest_current, &latest_desired);
-            if !matches!(
-                latest_change,
-                VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion)
-            ) {
-                // Converged or changed by another actor; apply normally
-                return kanidm.apply(&ctx, latest_desired).await;
-            }
-
-            // 5. Delete the StatefulSet with ORPHAN propagation (pods and PVCs survive)
-            info!(
-                resource.name = %name,
-                resource.namespace = %namespace,
-                "deleting StatefulSet with orphan propagation for storage expansion; \
-                 pods and PVCs will be adopted by the recreated StatefulSet"
-            );
-
-            let delete_params = kube::api::DeleteParams {
-                propagation_policy: Some(kube::api::PropagationPolicy::Orphan),
-                ..Default::default()
-            };
-
-            match api.delete(&name, &delete_params).await {
-                Ok(_) => {}
-                Err(kube::Error::Api(ae)) if ae.code == 404 => {
-                    // Already gone; just apply desired
-                    return kanidm.apply(&ctx, latest_desired).await;
-                }
-                Err(e) => {
-                    return Err(Error::kube_error(
-                        "delete",
+                // 3. Re-read and reclassify immediately before destruction
+                let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
+                    Error::kube_error(
+                        "re-read before deletion",
                         "StatefulSet",
                         &namespace,
                         &name,
                         e,
-                    ));
+                    )
+                })?
+                else {
+                    // StatefulSet gone; just apply desired
+                    return kanidm.apply(&ctx, live_desired).await;
+                };
+
+                let mut latest_desired = live_desired.clone();
+                preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
+
+                // 4. Re-classify; if no longer StorageSizeOnly(Expansion), just apply normally
+                let latest_change = classify_volume_claim_change(&latest_current, &latest_desired);
+                if !matches!(
+                    latest_change,
+                    VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion)
+                ) {
+                    // Converged or changed by another actor; apply normally
+                    return kanidm.apply(&ctx, latest_desired).await;
                 }
+
+                // 5. Delete the StatefulSet with ORPHAN propagation (pods and PVCs survive)
+                info!(
+                    resource.name = %name,
+                    resource.namespace = %namespace,
+                    "deleting StatefulSet with orphan propagation for storage expansion; \
+                     pods and PVCs will be adopted by the recreated StatefulSet"
+                );
+
+                let delete_params = kube::api::DeleteParams {
+                    propagation_policy: Some(kube::api::PropagationPolicy::Orphan),
+                    ..Default::default()
+                };
+
+                match api.delete(&name, &delete_params).await {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(ae)) if ae.code == 404 => {
+                        // Already gone; just apply desired
+                        return kanidm.apply(&ctx, latest_desired).await;
+                    }
+                    Err(e) => {
+                        return Err(Error::kube_error(
+                            "delete",
+                            "StatefulSet",
+                            &namespace,
+                            &name,
+                            e,
+                        ));
+                    }
+                }
+
+                ctx.kaniop_ctx
+                    .metrics
+                    .reconcile_deploy_delete_create_inc("StatefulSet", "storage_expansion");
+
+                // 6. Wait for deletion to complete
+                wait_for_statefulset_deletion(ctx.kaniop_ctx.client.clone(), &namespace, &name)
+                    .await?;
+
+                // 7. Apply the StatefulSet with NEW volumeClaimTemplates; it adopts existing pods
+                //    via selector and existing PVCs by name
+                return kanidm.apply(&ctx, latest_desired).await;
             }
-
-            ctx.kaniop_ctx
-                .metrics
-                .reconcile_deploy_delete_create_inc("StatefulSet", "storage_expansion");
-
-            // 6. Wait for deletion to complete
-            wait_for_statefulset_deletion(ctx.kaniop_ctx.client.clone(), &namespace, &name).await?;
-
-            // 7. Apply the StatefulSet with NEW volumeClaimTemplates; it adopts existing pods
-            //    via selector and existing PVCs by name
-            return kanidm.apply(&ctx, latest_desired).await;
-        }
-        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
-            return Err(Error::MissingData(format!(
-                "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+                return Err(Error::MissingData(format!(
+                    "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
                  PVCs cannot be shrunk. Revert the storage size change or create a new \
                  StatefulSet with the desired size."
-            )));
+                )));
+            }
+            VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
         }
-        VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
-    }
 
-    match classify_statefulset_change(&live_current, &live_desired) {
-        StatefulSetApplyStrategy::Apply => match cache_miss_422_error {
-            Some(error) => Err(error),
-            None => kanidm.apply(&ctx, live_desired).await,
-        },
-        StatefulSetApplyStrategy::Recreate { .. } => {
-            // An update 422 can combine an immutable conflict with independently-invalid desired
-            // state. Validate the replacement as a dry-run CREATE before deleting the live object,
-            // so create-time validation runs without the existing object's immutable-update check.
-            validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
+        match classify_statefulset_change(&live_current, &live_desired) {
+            StatefulSetApplyStrategy::Apply => match cache_miss_422_error {
+                Some(error) => Err(error),
+                None => kanidm.apply(&ctx, live_desired).await,
+            },
+            StatefulSetApplyStrategy::Recreate { .. } => {
+                // An update 422 can combine an immutable conflict with independently-invalid desired
+                // state. Validate the replacement as a dry-run CREATE before deleting the live object,
+                // so create-time validation runs without the existing object's immutable-update check.
+                validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
 
-            // Re-read and reclassify immediately before destruction. Another actor or an earlier
-            // reconcile may have changed the live immutable fields or PVC-retention semantics.
-            let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
-                Error::kube_error(
-                    "re-read before deletion",
-                    "StatefulSet",
-                    &namespace,
-                    &name,
-                    e,
-                )
-            })?
-            else {
-                return kanidm.apply(&ctx, live_desired).await;
-            };
-            let mut latest_desired = live_desired.clone();
-            preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
+                // Re-read and reclassify immediately before destruction. Another actor or an earlier
+                // reconcile may have changed the live immutable fields or PVC-retention semantics.
+                let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
+                    Error::kube_error(
+                        "re-read before deletion",
+                        "StatefulSet",
+                        &namespace,
+                        &name,
+                        e,
+                    )
+                })?
+                else {
+                    return kanidm.apply(&ctx, live_desired).await;
+                };
+                let mut latest_desired = live_desired.clone();
+                preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
 
-            match classify_statefulset_change(&latest_current, &latest_desired) {
-                StatefulSetApplyStrategy::Apply => kanidm.apply(&ctx, latest_desired).await,
-                StatefulSetApplyStrategy::Recreate { immutable_fields } => {
-                    // Validate the replacement StatefulSet via a dry-run CREATE before deleting
-                    // the live object. This prevents deleting on a mixed 422 (immutable conflict
-                    // + independently-invalid desired state) where the replacement would still
-                    // be rejected by the API.
-                    validate_statefulset_replacement(&api, &latest_desired, &namespace, &name)
+                match classify_statefulset_change(&latest_current, &latest_desired) {
+                    StatefulSetApplyStrategy::Apply => kanidm.apply(&ctx, latest_desired).await,
+                    StatefulSetApplyStrategy::Recreate { immutable_fields } => {
+                        // Validate the replacement StatefulSet via a dry-run CREATE before deleting
+                        // the live object. This prevents deleting on a mixed 422 (immutable conflict
+                        // + independently-invalid desired state) where the replacement would still
+                        // be rejected by the API.
+                        validate_statefulset_replacement(&api, &latest_desired, &namespace, &name)
+                            .await?;
+
+                        info!(resource.name = %name, resource.namespace = %namespace, ?immutable_fields, "recreating StatefulSet because immutable fields changed");
+                        kanidm.delete(&ctx, &latest_current).await?;
+                        ctx.kaniop_ctx
+                            .metrics
+                            .reconcile_deploy_delete_create_inc("StatefulSet", "immutable_spec");
+                        wait_for_statefulset_deletion(
+                            ctx.kaniop_ctx.client.clone(),
+                            &namespace,
+                            &name,
+                        )
                         .await?;
-
-                    info!(resource.name = %name, resource.namespace = %namespace, ?immutable_fields, "recreating StatefulSet because immutable fields changed");
-                    kanidm.delete(&ctx, &latest_current).await?;
-                    ctx.kaniop_ctx
-                        .metrics
-                        .reconcile_deploy_delete_create_inc("StatefulSet", "immutable_spec");
-                    wait_for_statefulset_deletion(ctx.kaniop_ctx.client.clone(), &namespace, &name)
-                        .await?;
-                    kanidm.apply(&ctx, latest_desired).await
+                        kanidm.apply(&ctx, latest_desired).await
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 /// Return true only when the error structurally wraps a Kubernetes HTTP 422 response.
