@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.27.2](https://github.com/pando85/kaniop/tree/v0.27.2) - 2026-12-28
+
+### Fixed
+
+- kanidm: Allow storage size changes to support PVC expansion ([c9ac130](https://github.com/pando85/kaniop/commit/c9ac1303b177115743755de01dab53617cc05e80))
+
+### Build
+
+- deps: Update Rust crate tokio to v1.55.1 ([dcd1dbb](https://github.com/pando85/kaniop/commit/dcd1dbb80cd5ebf4f0d16652cd503cc60c9b374e))
+- deps: Update Rust crate flate2 to v1.2.0 ([a1fd221](https://github.com/pando85/kaniop/commit/a1fd22119a480522c84cf5a878e8d9524f33384c))
+- deps: Update Rust crate thiserror to v2.0.26 ([8d63fcb](https://github.com/pando85/kaniop/commit/8d63fcb10c5171c5d0360c2d7772f1cf3ca4e502))
+- deps: Update Rust crate thiserror to v2.0.27 ([49b6ae7](https://github.com/pando85/kaniop/commit/49b6ae74b90c2778979c7adcfa5744d0ffdfbdef))
+
 ## [v0.27.1](https://github.com/pando85/kaniop/tree/v0.27.1) - 2026-12-24
 
 ### Fixed
