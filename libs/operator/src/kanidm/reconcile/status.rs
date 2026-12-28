@@ -34,6 +34,8 @@ const TYPE_PROGRESSING: &str = "Progressing";
 const TYPE_INITIALIZED: &str = "Initialized";
 /// Indicates whether the StatefulSet has failed to create or delete replicas.
 const TYPE_REPLICA_FAILURE: &str = "ReplicaFailure";
+/// PVC storage expansion failed because the storage class does not support volume expansion.
+const TYPE_STORAGE_EXPANSION: &str = "StorageExpansion";
 
 const CONDITION_TRUE: &str = "True";
 const CONDITION_FALSE: &str = "False";
@@ -252,13 +254,17 @@ impl StatusExt for Kanidm {
             .as_ref()
             .and_then(|s| s.mail_sender.clone());
 
+        // Read previous conditions from the live object (not the stale `self`) so that
+        // conditions patched mid-reconcile (e.g. StorageExpansion) survive the post-reconcile
+        // status update.
+        let previous_conditions = current_kanidm
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.clone())
+            .unwrap_or_default();
+
         let new_status = generate_status(
-            self.status
-                .as_ref()
-                .cloned()
-                .unwrap_or_default()
-                .conditions
-                .unwrap_or_default(),
+            previous_conditions,
             &sts_status,
             admin_secret,
             replica_infos,
@@ -366,6 +372,94 @@ pub fn is_kanidm_initialized(status: KanidmStatus) -> bool {
         .unwrap_or_default()
         .iter()
         .any(|c| c.type_ == TYPE_INITIALIZED && c.status == CONDITION_TRUE)
+}
+
+/// Check whether the Kanidm already has a `StorageExpansion=False` condition with
+/// reason `VolumeExpansionNotSupported` for the current generation. When present,
+/// the expansion arm should skip to avoid retrying a known-unsupported expansion.
+pub fn has_storage_expansion_not_supported(kanidm: &Kanidm) -> bool {
+    let generation = kanidm.metadata.generation;
+    kanidm
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions.iter().any(|c| {
+                c.type_ == TYPE_STORAGE_EXPANSION
+                    && c.status == CONDITION_FALSE
+                    && c.reason == "VolumeExpansionNotSupported"
+                    && c.observed_generation == generation
+            })
+        })
+}
+
+/// Patch the Kanidm status with a `StorageExpansion=False` condition indicating
+/// that the storage class does not support volume expansion.
+///
+/// Reads the live Kanidm's current status conditions, upserts the `StorageExpansion`
+/// condition into the full array (preserving sibling conditions and transition times),
+/// and patches the complete conditions array via the status subresource.
+pub async fn patch_storage_expansion_not_supported(
+    kanidm: &Kanidm,
+    ctx: &Arc<Context>,
+    message: &str,
+) -> Result<()> {
+    let name = kanidm.name_any();
+    let namespace = kanidm.get_namespace();
+    let kanidm_api = Api::<Kanidm>::namespaced(ctx.kaniop_ctx.client.clone(), &namespace);
+
+    // Read the live Kanidm to get current conditions.
+    let live = match kanidm_api.get_opt(&name).await {
+        Ok(Some(live)) => live,
+        Ok(None) => {
+            // Object is gone; nothing to patch.
+            debug!(%name, %namespace, "Kanidm not found when patching StorageExpansion condition; skipping");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(Error::KubeError(
+                format!("failed to get Kanidm {namespace}/{name} for status patch"),
+                Box::new(e),
+            ));
+        }
+    };
+
+    let current_conditions = live
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.clone())
+        .unwrap_or_default();
+
+    let new_condition = Condition {
+        type_: TYPE_STORAGE_EXPANSION.to_string(),
+        status: CONDITION_FALSE.to_string(),
+        reason: "VolumeExpansionNotSupported".to_string(),
+        message: message.to_string(),
+        last_transition_time: Time(Timestamp::now()),
+        observed_generation: kanidm.metadata.generation,
+    };
+
+    // Upsert the StorageExpansion condition into the full array, preserving siblings
+    // and transition times for unchanged conditions.
+    let updated_conditions = update_conditions(current_conditions, &new_condition);
+
+    let patch = serde_json::json!({
+        "status": {
+            "conditions": updated_conditions
+        }
+    });
+
+    debug!(%name, %namespace, "patching StorageExpansion=False condition with full conditions array");
+    kanidm_api
+        .patch_status(&name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|e| {
+            Error::KubeError(
+                format!("failed to patch Kanidm/status {namespace}/{name}"),
+                Box::new(e),
+            )
+        })?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +709,11 @@ fn generate_status_conditions(
     .fold(previous_conditions, |previous_conditions, c| {
         update_conditions(previous_conditions, &c)
     })
+    .into_iter()
+    // Drop a StorageExpansion condition when the generation has changed (the user edited
+    // the spec, so the expansion should be retried). Keep it while the generation matches.
+    .filter(|c| c.type_ != TYPE_STORAGE_EXPANSION || c.observed_generation == kanidm_generation)
+    .collect()
 }
 
 /// Update conditions based on the current status and previous conditions in the Kanidm.
@@ -900,5 +999,138 @@ mod test {
                 .iter()
                 .any(|c| c.type_ == TYPE_AVAILABLE && c.status == CONDITION_TRUE)
         );
+    }
+
+    fn storage_expansion_condition(generation: i64) -> Condition {
+        Condition {
+            type_: TYPE_STORAGE_EXPANSION.to_string(),
+            status: CONDITION_FALSE.to_string(),
+            reason: "VolumeExpansionNotSupported".to_string(),
+            message: "storage class must support volume expansion".to_string(),
+            last_transition_time: Time(Timestamp::from_second(1_700_000_000).unwrap()),
+            observed_generation: Some(generation),
+        }
+    }
+
+    #[test]
+    fn test_storage_expansion_condition_preserved_for_same_generation() {
+        let sts_statuses = [ready_statefulset_status()];
+        let previous = vec![storage_expansion_condition(2)];
+
+        let conditions = generate_status_conditions(previous, &sts_statuses, true, &[], Some(2));
+
+        let storage_expansion = conditions
+            .iter()
+            .find(|c| c.type_ == TYPE_STORAGE_EXPANSION)
+            .expect("StorageExpansion condition should be preserved");
+        assert_eq!(storage_expansion.status, CONDITION_FALSE);
+        assert_eq!(storage_expansion.reason, "VolumeExpansionNotSupported");
+        assert_eq!(storage_expansion.observed_generation, Some(2));
+    }
+
+    #[test]
+    fn test_storage_expansion_condition_dropped_when_generation_changes() {
+        let sts_statuses = [ready_statefulset_status()];
+        let previous = vec![storage_expansion_condition(1)];
+
+        let conditions = generate_status_conditions(previous, &sts_statuses, true, &[], Some(2));
+
+        assert!(
+            conditions.iter().all(|c| c.type_ != TYPE_STORAGE_EXPANSION),
+            "StorageExpansion condition should be dropped when generation changes"
+        );
+    }
+
+    #[test]
+    fn test_storage_expansion_condition_not_present_without_previous() {
+        let sts_statuses = [ready_statefulset_status()];
+
+        let conditions = generate_status_conditions(Vec::new(), &sts_statuses, true, &[], Some(1));
+
+        assert!(
+            conditions.iter().all(|c| c.type_ != TYPE_STORAGE_EXPANSION),
+            "StorageExpansion condition should not appear without previous condition"
+        );
+    }
+
+    #[test]
+    fn test_upsert_storage_expansion_preserves_sibling_conditions() {
+        let previous_conditions = vec![
+            create_condition(TYPE_AVAILABLE, CONDITION_TRUE),
+            create_condition(TYPE_PROGRESSING, CONDITION_FALSE),
+            create_condition(TYPE_INITIALIZED, CONDITION_TRUE),
+            create_condition(TYPE_REPLICA_FAILURE, CONDITION_FALSE),
+        ];
+        let new_condition = Condition {
+            type_: TYPE_STORAGE_EXPANSION.to_string(),
+            status: CONDITION_FALSE.to_string(),
+            reason: "VolumeExpansionNotSupported".to_string(),
+            message: "test message".to_string(),
+            last_transition_time: Time(Timestamp::now()),
+            observed_generation: Some(1),
+        };
+
+        let updated = update_conditions(previous_conditions.clone(), &new_condition);
+
+        // All sibling conditions must be preserved
+        assert_eq!(updated.len(), 5);
+        assert!(
+            updated
+                .iter()
+                .any(|c| c.type_ == TYPE_AVAILABLE && c.status == CONDITION_TRUE)
+        );
+        assert!(
+            updated
+                .iter()
+                .any(|c| c.type_ == TYPE_PROGRESSING && c.status == CONDITION_FALSE)
+        );
+        assert!(
+            updated
+                .iter()
+                .any(|c| c.type_ == TYPE_INITIALIZED && c.status == CONDITION_TRUE)
+        );
+        assert!(
+            updated
+                .iter()
+                .any(|c| c.type_ == TYPE_REPLICA_FAILURE && c.status == CONDITION_FALSE)
+        );
+        // StorageExpansion must be added
+        assert!(updated.iter().any(|c| c.type_ == TYPE_STORAGE_EXPANSION));
+    }
+
+    #[test]
+    fn test_upsert_storage_expansion_preserves_transition_time_when_unchanged() {
+        let original_time = Time(Timestamp::from_second(1_700_000_000).unwrap());
+        let previous_conditions = vec![
+            create_condition(TYPE_AVAILABLE, CONDITION_TRUE),
+            Condition {
+                type_: TYPE_STORAGE_EXPANSION.to_string(),
+                status: CONDITION_FALSE.to_string(),
+                reason: "VolumeExpansionNotSupported".to_string(),
+                message: "same message".to_string(),
+                last_transition_time: original_time.clone(),
+                observed_generation: Some(1),
+            },
+        ];
+        // Upsert the same condition (same status, reason, message)
+        let new_condition = Condition {
+            type_: TYPE_STORAGE_EXPANSION.to_string(),
+            status: CONDITION_FALSE.to_string(),
+            reason: "VolumeExpansionNotSupported".to_string(),
+            message: "same message".to_string(),
+            last_transition_time: Time(Timestamp::now()), // different time, should be replaced
+            observed_generation: Some(1),
+        };
+
+        let updated = update_conditions(previous_conditions, &new_condition);
+
+        let storage_expansion = updated
+            .iter()
+            .find(|c| c.type_ == TYPE_STORAGE_EXPANSION)
+            .expect("StorageExpansion condition should exist");
+        // Transition time should be preserved because status/reason are unchanged
+        assert_eq!(storage_expansion.last_transition_time, original_time);
+        // Available condition should still be present
+        assert!(updated.iter().any(|c| c.type_ == TYPE_AVAILABLE));
     }
 }
