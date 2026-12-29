@@ -239,7 +239,7 @@ jobs:
           sudo mv linux-amd64/helm /usr/local/bin/helm
 
       - name: Download image artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: kaniop-images
           path: ${{ runner.temp }}/kaniop-artifacts
@@ -250,7 +250,7 @@ jobs:
           docker image ls
 
       - name: Download CRDs artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: kaniop-crds
           path: charts/kaniop/crds
@@ -364,7 +364,7 @@ jobs:
           sudo mv linux-amd64/helm /usr/local/bin/helm
 
       - name: Download image artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: kaniop-images
           path: ${{ runner.temp }}/kaniop-artifacts
@@ -375,7 +375,7 @@ jobs:
           docker image ls
 
       - name: Download CRDs artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: kaniop-crds
           path: charts/kaniop/crds
