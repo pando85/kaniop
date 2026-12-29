@@ -85,6 +85,43 @@ pub static KANIDM_FINALIZER: &str = "kanidms.kaniop.rs/finalizer";
 
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Requeue interval used while an applied StatefulSet is still converging (e.g. right after an
+/// orphan-recreate storage expansion, or during a rollout). The Kanidm status is derived from the
+/// StatefulSet reflector cache, which lags behind a freshly (re)created StatefulSet; a short requeue
+/// guarantees a follow-up reconcile refreshes the status instead of leaving it stale until the next
+/// watch event or the 24h default requeue.
+const PROGRESSING_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether a StatefulSet's status reflects a fully converged spec: the StatefulSet controller has
+/// observed the current generation and all desired replicas are available. A freshly (re)created
+/// StatefulSet has no/lagging status, so it is not converged and warrants a short requeue.
+fn statefulset_converged(sts: &StatefulSet) -> bool {
+    let desired_replicas = sts
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.replicas)
+        .unwrap_or(1);
+    let Some(status) = sts.status.as_ref() else {
+        return false;
+    };
+    let generation = sts.metadata.generation.unwrap_or(0);
+    if status.observed_generation.unwrap_or(0) < generation {
+        return false;
+    }
+    status.available_replicas.unwrap_or(0) >= desired_replicas
+}
+
+/// Requeue interval for a reconcile pass: short while any applied StatefulSet is still converging so
+/// the Kanidm status is refreshed promptly, otherwise the default long interval. An empty slice (no
+/// StatefulSet applied, e.g. upgrade blocked) uses the default interval.
+fn reconcile_requeue_interval(applied_statefulsets: &[StatefulSet]) -> Duration {
+    if applied_statefulsets.iter().all(statefulset_converged) {
+        DEFAULT_RECONCILE_INTERVAL
+    } else {
+        PROGRESSING_RECONCILE_INTERVAL
+    }
+}
+
 static LABELS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     BTreeMap::from([
         (NAME_LABEL.to_string(), "kanidm".to_string()),
@@ -1331,6 +1368,102 @@ mod statefulset_recreate_recovery_tests {
     }
 }
 
+#[cfg(test)]
+mod requeue_interval_tests {
+    use super::{
+        DEFAULT_RECONCILE_INTERVAL, PROGRESSING_RECONCILE_INTERVAL, reconcile_requeue_interval,
+        statefulset_converged,
+    };
+
+    use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec, StatefulSetStatus};
+    use kube::api::ObjectMeta;
+
+    fn sts(
+        generation: i64,
+        observed_generation: Option<i64>,
+        replicas: i32,
+        available_replicas: Option<i32>,
+    ) -> StatefulSet {
+        StatefulSet {
+            metadata: ObjectMeta {
+                generation: Some(generation),
+                ..Default::default()
+            },
+            spec: Some(StatefulSetSpec {
+                replicas: Some(replicas),
+                ..Default::default()
+            }),
+            status: Some(StatefulSetStatus {
+                observed_generation,
+                available_replicas,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn fresh_recreated_statefulset_without_status_is_not_converged() {
+        let mut fresh = sts(1, None, 2, None);
+        fresh.status = None;
+        assert!(!statefulset_converged(&fresh));
+    }
+
+    #[test]
+    fn stale_observed_generation_is_not_converged() {
+        assert!(!statefulset_converged(&sts(3, Some(2), 2, Some(2))));
+    }
+
+    #[test]
+    fn missing_observed_generation_is_not_converged() {
+        assert!(!statefulset_converged(&sts(1, None, 1, Some(1))));
+    }
+
+    #[test]
+    fn fewer_available_replicas_than_desired_is_not_converged() {
+        assert!(!statefulset_converged(&sts(1, Some(1), 2, Some(1))));
+        assert!(!statefulset_converged(&sts(1, Some(1), 2, None)));
+    }
+
+    #[test]
+    fn fully_available_statefulset_is_converged() {
+        assert!(statefulset_converged(&sts(1, Some(1), 2, Some(2))));
+    }
+
+    #[test]
+    fn defaults_to_one_replica_when_unset() {
+        let mut single = sts(1, Some(1), 1, Some(1));
+        single.spec.as_mut().unwrap().replicas = None;
+        assert!(statefulset_converged(&single));
+    }
+
+    #[test]
+    fn requeue_is_short_while_any_statefulset_is_progressing() {
+        let converged = sts(1, Some(1), 2, Some(2));
+        let fresh = sts(1, None, 2, None);
+        assert_eq!(
+            reconcile_requeue_interval(&[converged, fresh]),
+            PROGRESSING_RECONCILE_INTERVAL
+        );
+        assert_eq!(
+            reconcile_requeue_interval(&[sts(1, Some(1), 2, Some(1))]),
+            PROGRESSING_RECONCILE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn requeue_is_default_when_all_statefulsets_converged() {
+        assert_eq!(
+            reconcile_requeue_interval(&[sts(1, Some(1), 2, Some(2))]),
+            DEFAULT_RECONCILE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn requeue_is_default_when_no_statefulset_applied() {
+        assert_eq!(reconcile_requeue_interval(&[]), DEFAULT_RECONCILE_INTERVAL);
+    }
+}
+
 async fn reconcile(
     kanidm: Arc<Kanidm>,
     ctx: Arc<Context>,
@@ -1629,7 +1762,21 @@ async fn reconcile(
         try_join_all(Vec::new())
     };
 
-    let (_, admin_secret_changed, replication_secrets_changed, _, _, _, _, _, _, _, _, _, _) = try_join!(
+    let (
+        _,
+        admin_secret_changed,
+        replication_secrets_changed,
+        applied_statefulsets,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = try_join!(
         sts_delete_futures,
         admin_secret_future,
         replication_secret_futures,
@@ -1714,7 +1861,10 @@ async fn reconcile(
         }
     }
 
-    Ok((Action::requeue(DEFAULT_RECONCILE_INTERVAL), changed))
+    Ok((
+        Action::requeue(reconcile_requeue_interval(&applied_statefulsets)),
+        changed,
+    ))
 }
 
 async fn cleanup(kanidm: Arc<Kanidm>, ctx: Arc<Context>) -> Result<(Action, bool)> {
