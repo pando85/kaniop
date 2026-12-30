@@ -25,6 +25,7 @@
       "always",
       [
         "backup",
+        "backup-core",
         "book",
         "changelog",
         "chart",

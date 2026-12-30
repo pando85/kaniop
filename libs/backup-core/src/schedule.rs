@@ -7,8 +7,8 @@
 
 use std::str::FromStr;
 
-use chrono::Utc;
 use cron::Schedule;
+use jiff::tz::TimeZone;
 
 /// Minimum `localVersions` that still lets the transport sidecar upload backups.
 ///
@@ -43,7 +43,7 @@ pub fn validate_backup_cron_schedule(schedule: &str) -> Result<(), String> {
              hour dom month dow) or 7-field (with year) expression"
         )
     })?;
-    if parsed.upcoming(Utc).next().is_none() {
+    if parsed.upcoming(TimeZone::UTC).next().is_none() {
         return Err(format!(
             "invalid cron schedule '{schedule}': Kanidm evaluates it as '{expression}', which \
              never fires; Kanidm would refuse to start"
