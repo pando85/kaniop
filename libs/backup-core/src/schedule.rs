@@ -5,9 +5,7 @@
 //! reports on or renders a Schedule must apply the same checks: the webhook, the schedule
 //! controller and the Kanidm StatefulSet renderer.
 
-use std::str::FromStr;
-
-use cron::Schedule;
+use cron::Dialect;
 use jiff::tz::TimeZone;
 
 /// Minimum `localVersions` that still lets the transport sidecar upload backups.
@@ -36,7 +34,13 @@ pub fn kanidm_cron_expression(schedule: &str) -> String {
 /// otherwise Kanidm exits with "will not match any date" and the primary pod crashloops.
 pub fn validate_backup_cron_schedule(schedule: &str) -> Result<(), String> {
     let expression = kanidm_cron_expression(schedule);
-    let parsed = Schedule::from_str(&expression).map_err(|e| {
+    // After Kanidm's rewrite, expressions have 6-7 fields with seconds first.
+    // Use a dialect that accepts this format (similar to Quartz but without requiring '?').
+    let dialect = Dialect::builder()
+        .seconds(cron::Presence::Required)
+        .years(cron::Presence::Optional)
+        .build();
+    let parsed = dialect.parse(&expression).map_err(|e| {
         format!(
             "invalid cron schedule '{schedule}': Kanidm evaluates it as '{expression}', which \
              does not parse ({e}); use a 5-field (min hour dom month dow), 6-field (sec min \
