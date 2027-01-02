@@ -687,7 +687,7 @@ impl StatefulSetExt for Kanidm {
                     .spec
                     .persistent_volume_claim_retention_policy
                     .clone(),
-                min_ready_seconds: self.spec.min_ready_seconds.filter(|&v| v >= 0),
+                min_ready_seconds: self.spec.min_ready_seconds,
                 volume_claim_templates,
                 ..StatefulSetSpec::default()
             }),
