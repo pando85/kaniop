@@ -1,5 +1,6 @@
 use serial_test::serial;
 
+use super::restore_marker::RestoreMarker;
 use super::{
     DEFAULT_REPLICA_GROUP_NAME, KANIDM_DEFAULT_SPEC_JSON, MINIO_BUCKET, MINIO_CA_CM,
     MINIO_CREDS_SECRET, MINIO_ENDPOINT, MINIO_REGION, STORAGE_VOLUME_CLAIM_TEMPLATE_JSON,
@@ -765,7 +766,9 @@ e2e_test!(
         wait_for(s.statefulset_api.clone(), &sts_name, is_statefulset_ready).await;
         wait_for_replication_success_with_timeout(&pod_api, &pod_names).await;
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let restore = create_restore(&restore_name, name, &kanidm_uid, &backup_name, &image);
@@ -815,6 +818,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
         assert!(status.restore_job_name.is_some());
         assert!(status.verify_job_name.is_some());
         assert!(status.replicas_cleared);
@@ -2989,7 +2993,9 @@ e2e_test!(
         let kanidm_uid = kanidm.uid().unwrap();
         let image = kanidm.spec.image.clone();
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let restore_name = format!("{name}-restore");
         let mut restore = KanidmRestore::new(
@@ -3065,6 +3071,7 @@ e2e_test!(
         let final_restore = restore_api.get(&restore_name).await.unwrap();
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
+        marker.assert_restored(name).await;
         assert!(
             status.database_mutation_started,
             "database_mutation_started should remain true after restart"
@@ -3290,7 +3297,9 @@ e2e_test!(
         let name = "test-restart-restoring";
         cleanup_restore_test_resources(name).await;
         let (s, kanidm_uid, image) = setup_kanidm_with_backup(name).await;
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
         let pvc_name = format!("kanidm-data-{sts_name}-0");
@@ -3336,6 +3345,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
 
         cleanup_restore_test_resources(name).await;
     }
@@ -3348,7 +3358,9 @@ e2e_test!(
         let name = "test-restart-verifying";
         cleanup_restore_test_resources(name).await;
         let (s, kanidm_uid, image) = setup_kanidm_with_backup(name).await;
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
 
         let sts_name = format!("{name}-{DEFAULT_REPLICA_GROUP_NAME}");
         let pvc_name = format!("kanidm-data-{sts_name}-0");
@@ -3394,6 +3406,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
 
         cleanup_restore_test_resources(name).await;
     }
@@ -3418,7 +3431,9 @@ e2e_test!(
         let kanidm_uid = kanidm.uid().unwrap();
         let image = kanidm.spec.image.clone();
 
+        let marker = RestoreMarker::create(name).await;
         let backup_name = trigger_backup_on_primary(&s, name).await;
+        marker.delete(name).await;
         let holder_name = create_pvc_holder_pod(&s.client, name, 1).await;
 
         let restore_name = format!("{name}-restore");
@@ -3461,6 +3476,7 @@ e2e_test!(
         let status = final_restore.status.unwrap();
         assert_eq!(status.phase, KanidmRestorePhase::Completed);
         assert!(status.database_mutation_started);
+        marker.assert_restored(name).await;
 
         cleanup_restore_test_resources(name).await;
     }

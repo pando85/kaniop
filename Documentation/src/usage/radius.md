@@ -537,7 +537,11 @@ with the operator's locked Kanidm client version: the same major and no newer mi
 restriction on the patch version and no separate RADIUS minimum.
 
 For example, with a client from the 1.12 series, `kanidm/server:1.12.3` maps to
-`kanidm/radius:1.12.3` without an operator code change. The RADIUS E2E suite validates the
+`kanidm/radius:1.12.3` without an operator code change. A stable `ghcr.io/pando85/kubidmd`
+tag maps to the Kubidm RADIUS image in the same way (`ghcr.io/pando85/kubidmd:1.13.0` to
+`ghcr.io/pando85/radius:1.13.0`), within the
+[Kubidm compatibility policy](kanidm.md#kubidm-server-images): up to one minor version newer
+than the client. The RADIUS E2E suite validates the
 locked dependency's published images, including the runtime contract (UID 497, GID 496)
 and live authentication on both supported architectures.
 Automatic inference is a compatibility policy, not proof that every accepted image has been

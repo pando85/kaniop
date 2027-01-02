@@ -58,6 +58,20 @@ pub fn get_image_tag(image: &str) -> Option<String> {
         .and_then(|(_, tag)| (!tag.is_empty()).then(|| tag.to_string()))
 }
 
+/// Return the image repository (registry and path) without its tag or digest.
+///
+/// A registry may contain a port, so only a colon in the last path segment
+/// separates the tag.
+#[inline]
+pub fn get_image_repository(image: &str) -> &str {
+    let repository_and_tag = image.split('@').next().unwrap_or_default();
+    let name_start = repository_and_tag.rfind('/').map_or(0, |index| index + 1);
+    match repository_and_tag[name_start..].find(':') {
+        Some(colon) => &repository_and_tag[..name_start + colon],
+        None => repository_and_tag,
+    }
+}
+
 /// Compute a deterministic SHA-256 hex digest of a secret's data.
 ///
 /// Entries are hashed in key order (`BTreeMap` iteration) with a NUL separator
@@ -97,7 +111,9 @@ pub fn last_transition_time(
 
 #[cfg(test)]
 mod test {
-    use super::{Container, Secret, get_image_tag, hash_secret_data, merge_containers};
+    use super::{
+        Container, Secret, get_image_repository, get_image_tag, hash_secret_data, merge_containers,
+    };
 
     use std::collections::BTreeMap;
 
@@ -133,6 +149,29 @@ mod test {
             ("kanidm/server:", None),
         ] {
             assert_eq!(get_image_tag(reference).as_deref(), expected, "{reference}");
+        }
+    }
+
+    #[test]
+    fn get_image_repository_strips_tag_and_digest_but_not_registry_port() {
+        for (reference, expected) in [
+            ("kanidm/server:1.11.2", "kanidm/server"),
+            ("kanidm/server", "kanidm/server"),
+            ("kanidm/server@sha256:deadbeef", "kanidm/server"),
+            (
+                "ghcr.io/pando85/kubidmd:devel@sha256:deadbeef",
+                "ghcr.io/pando85/kubidmd",
+            ),
+            (
+                "registry.example.com:5000/kanidm/server:1.11.2",
+                "registry.example.com:5000/kanidm/server",
+            ),
+            (
+                "registry.example.com:5000/kanidm/server",
+                "registry.example.com:5000/kanidm/server",
+            ),
+        ] {
+            assert_eq!(get_image_repository(reference), expected, "{reference}");
         }
     }
 

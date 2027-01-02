@@ -77,6 +77,15 @@ static ARCHIVED_OPERATOR_LOGS: LazyLock<Mutex<BTreeMap<String, String>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn radius_image() -> String {
+    crate::kanidm::radius_image_override().unwrap_or_else(|| {
+        format!(
+            "kanidm/radius:{}",
+            crate::kanidm::get_dependency_version().unwrap()
+        )
+    })
+}
+
+fn upstream_radius_image() -> String {
     format!(
         "kanidm/radius:{}",
         crate::kanidm::get_dependency_version().unwrap()
@@ -91,7 +100,7 @@ fn assert_radius_image_pairing() {
     let server = format!("kanidm/server:{version}");
     assert_eq!(
         resolve_radius_image(&server, None),
-        Ok(radius_image()),
+        Ok(upstream_radius_image()),
         "RADIUS image pairing must support the locked Kanidm version {version}"
     );
 }
@@ -578,7 +587,7 @@ fn radius_spec(
     if let Some(namespace) = kanidm_namespace {
         kanidm_ref["namespace"] = json!(namespace);
     }
-    json!({
+    let mut spec = json!({
         "kanidmRef": kanidm_ref,
         "replicas": replicas,
         "authorization": {
@@ -593,7 +602,12 @@ fn radius_spec(
         }],
         "radiusTls": {"secretRef": {"name": format!("{name}-eap")}},
         "kanidmTls": {"caBundleRef": {"kind": "ConfigMap", "name": CA_CONFIG_MAP, "key": "ca.crt"}},
-    })
+    });
+    // An overridden server image (moving tag or digest) cannot be paired automatically.
+    if let Some(image) = crate::kanidm::radius_image_override() {
+        spec["image"] = json!(image);
+    }
+    spec
 }
 
 impl Case {

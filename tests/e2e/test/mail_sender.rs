@@ -263,10 +263,7 @@ e2e_test!(mail_sender_create, {
         .unwrap();
     admission.expect("generated mail sender must pass restricted Pod Security Admission");
 
-    let expected_image = format!(
-        "kanidm/tools:{}",
-        crate::kanidm::get_dependency_version().unwrap()
-    );
+    let expected_image = crate::kanidm::default_tools_image();
     assert_eq!(container.image.as_deref(), Some(expected_image.as_str()));
     assert!(
         container

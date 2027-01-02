@@ -3,6 +3,7 @@ mod backup_transport;
 mod domain_appearance;
 mod replication;
 mod restore;
+mod restore_marker;
 mod storage_admission;
 mod upgrade;
 
@@ -17,7 +18,7 @@ pub struct UploadOptions<'a> {
     pub extra_operation_fields: Option<serde_json::Value>,
 }
 
-use crate::kanidm::get_dependency_version;
+use crate::kanidm::kanidm_image;
 use crate::test::{init_crypto_provider, wait_for};
 
 use std::collections::BTreeMap;
@@ -53,7 +54,7 @@ const DEFAULT_REPLICA_GROUP_NAME: &str = "default";
 static KANIDM_DEFAULT_SPEC_JSON: LazyLock<serde_json::Value> = LazyLock::new(|| {
     json!({
         "domain": "idm.example.com",
-        "image": format!("kanidm/server:{}", get_dependency_version().unwrap()),
+        "image": kanidm_image(),
         "replicaGroups": [{"name": DEFAULT_REPLICA_GROUP_NAME, "replicas": 1}],
     })
 });
