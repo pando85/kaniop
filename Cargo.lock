@@ -1103,9 +1103,9 @@ dependencies = [
 
 [[package]]
 name = "cron"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "284384f9173607fab9768f713ac4bab914cfff17d4755c8c9d309ea7fff96b31"
+checksum = "b56b0c5f6dd4e7e218c03fb67db09fd4b9dfd4f307a7a00afeb9c81e8f9f49aa"
 dependencies = [
  "bon",
  "jiff 1.2.0",
