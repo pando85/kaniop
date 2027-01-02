@@ -26,6 +26,7 @@ use k8s_openapi::api::core::v1::{
     ObjectFieldSelector, PersistentVolumeClaim, PodSpec, PodTemplateSpec, Probe, SecretKeySelector,
     SecretVolumeSource, Volume, VolumeMount,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::ResourceExt;
@@ -253,6 +254,304 @@ pub(super) fn classify_statefulset_change(
     } else {
         StatefulSetApplyStrategy::Recreate { immutable_fields }
     }
+}
+
+/// Classification of a change to a single volume claim template's storage request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageSizeChange {
+    /// The storage request increased.
+    Expansion,
+    /// The storage request decreased.
+    Decrease,
+}
+
+/// Classification of changes between current and desired volume claim templates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeClaimChange {
+    /// Templates are identical (after normalization).
+    Unchanged,
+    /// Only the storage size changed. The variant indicates the direction.
+    StorageSizeOnly(StorageSizeChange),
+    /// Fields other than (or in addition to) storage size changed.
+    OtherChange,
+}
+
+/// Routing decision for the cache-hit path of the StatefulSet reconciler.
+///
+/// Extracted as a pure helper so the decision can be unit-tested without the
+/// async Kubernetes client, reflector stores, and mock API server scaffolding
+/// that the full reconciler requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CacheHitRoute {
+    /// The storage request decreased: reject without touching Kubernetes.
+    RejectDecrease,
+    /// Apply the desired object via SSA without a live GET.
+    Apply,
+    /// Re-read the live StatefulSet and reclassify before acting.
+    ///
+    /// Used for storage expansion (which must reach the live recheck so the
+    /// native-apply attempt followed by orphan-recreate recovery runs) and
+    /// for immutable-field changes whose strategy is `Recreate` (which must
+    /// also reach the live recheck because the cache cannot be trusted for
+    /// destructive decisions).
+    LiveRecheck,
+}
+
+/// Decide how the cache-hit path should proceed given the volume-claim classification
+/// and the (separately computed) StatefulSet apply strategy.
+///
+/// Storage expansion must never take the immediate SSA apply shortcut: applying new
+/// `volumeClaimTemplates` to a live StatefulSet is rejected with HTTP 422 on clusters
+/// that don't support in-place template updates, which would mask the orphan-recreate
+/// recovery path. Expansion always routes to the live recheck so the native-apply
+/// attempt followed by orphan-recreate recovery runs.
+pub(super) fn cache_hit_route(
+    volume_claim_change: &VolumeClaimChange,
+    statefulset_strategy_apply: bool,
+) -> CacheHitRoute {
+    match volume_claim_change {
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+            CacheHitRoute::LiveRecheck
+        }
+        VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+            CacheHitRoute::RejectDecrease
+        }
+        VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {
+            if statefulset_strategy_apply {
+                CacheHitRoute::Apply
+            } else {
+                CacheHitRoute::LiveRecheck
+            }
+        }
+    }
+}
+
+/// Extract the `resources.requests.storage` quantity from a PVC template, if present.
+fn storage_request_quantity(pvc: &PersistentVolumeClaim) -> Option<Quantity> {
+    pvc.spec
+        .as_ref()?
+        .resources
+        .as_ref()?
+        .requests
+        .as_ref()?
+        .get("storage")
+        .cloned()
+}
+
+/// Parse a Kubernetes `Quantity` string into bytes for comparison.
+///
+/// Supports the common suffixes: `E`, `P`, `T`, `G`, `M`, `K` (decimal) and
+/// `Ei`, `Pi`, `Ti`, `Gi`, `Mi`, `Ki` (binary). Plain integers are bytes.
+pub(super) fn quantity_to_bytes(q: &Quantity) -> Option<u128> {
+    let s = &q.0;
+    if s.is_empty() {
+        return None;
+    }
+
+    // Try binary suffixes first (two-char suffixes)
+    if let Some(num_str) = s.strip_suffix("Ei") {
+        return num_str
+            .parse::<u128>()
+            .ok()
+            .map(|v| v * 1024 * 1024 * 1024 * 1024 * 1024 * 1024);
+    }
+    if let Some(num_str) = s.strip_suffix("Pi") {
+        return num_str
+            .parse::<u128>()
+            .ok()
+            .map(|v| v * 1024 * 1024 * 1024 * 1024 * 1024);
+    }
+    if let Some(num_str) = s.strip_suffix("Ti") {
+        return num_str
+            .parse::<u128>()
+            .ok()
+            .map(|v| v * 1024 * 1024 * 1024 * 1024);
+    }
+    if let Some(num_str) = s.strip_suffix("Gi") {
+        return num_str.parse::<u128>().ok().map(|v| v * 1024 * 1024 * 1024);
+    }
+    if let Some(num_str) = s.strip_suffix("Mi") {
+        return num_str.parse::<u128>().ok().map(|v| v * 1024 * 1024);
+    }
+    if let Some(num_str) = s.strip_suffix("Ki") {
+        return num_str.parse::<u128>().ok().map(|v| v * 1024);
+    }
+
+    // Decimal suffixes (single-char)
+    if let Some(num_str) = s.strip_suffix('E') {
+        return num_str
+            .parse::<u128>()
+            .ok()
+            .map(|v| v * 1_000_000_000_000_000_000);
+    }
+    if let Some(num_str) = s.strip_suffix('P') {
+        return num_str
+            .parse::<u128>()
+            .ok()
+            .map(|v| v * 1_000_000_000_000_000);
+    }
+    if let Some(num_str) = s.strip_suffix('T') {
+        return num_str.parse::<u128>().ok().map(|v| v * 1_000_000_000_000);
+    }
+    if let Some(num_str) = s.strip_suffix('G') {
+        return num_str.parse::<u128>().ok().map(|v| v * 1_000_000_000);
+    }
+    if let Some(num_str) = s.strip_suffix('M') {
+        return num_str.parse::<u128>().ok().map(|v| v * 1_000_000);
+    }
+    if let Some(num_str) = s.strip_suffix('K') {
+        return num_str.parse::<u128>().ok().map(|v| v * 1_000);
+    }
+
+    // Plain integer (bytes)
+    s.parse::<u128>().ok()
+}
+
+/// Classify the change between current and desired volume claim templates.
+///
+/// Returns [`VolumeClaimChange::Unchanged`] when the normalized templates are identical.
+/// Returns [`VolumeClaimChange::StorageSizeOnly`] when only the storage request quantity
+/// changed. Returns [`VolumeClaimChange::OtherChange`] when any other field differs.
+pub fn classify_volume_claim_change(
+    current: &StatefulSet,
+    desired: &StatefulSet,
+) -> VolumeClaimChange {
+    let current_templates = current
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref());
+    let desired_templates = desired
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref());
+
+    match (current_templates, desired_templates) {
+        (None, None) => VolumeClaimChange::Unchanged,
+        (Some(_), None) | (None, Some(_)) => VolumeClaimChange::OtherChange,
+        (Some(current), Some(desired)) => {
+            if current.len() != desired.len() {
+                return VolumeClaimChange::OtherChange;
+            }
+
+            let mut any_storage_size_change = false;
+            let mut any_other_change = false;
+
+            for (cur, des) in current.iter().zip(desired.iter()) {
+                // Match by template name
+                if cur.metadata.name != des.metadata.name {
+                    any_other_change = true;
+                    continue;
+                }
+
+                let cur_qty = storage_request_quantity(cur);
+                let des_qty = storage_request_quantity(des);
+
+                // Build copies of the specs with storage zeroed out and API defaults
+                // normalized so that live-vs-generated differences do not cause
+                // spurious OtherChange classifications.
+                let mut cur_normalized = clear_storage_request(cur);
+                let mut des_normalized = clear_storage_request(des);
+                normalize_pvc_template_for_comparison(&mut cur_normalized);
+                normalize_pvc_template_for_comparison(&mut des_normalized);
+
+                if cur_normalized != des_normalized {
+                    any_other_change = true;
+                }
+
+                if cur_qty != des_qty {
+                    any_storage_size_change = true;
+                }
+            }
+
+            if any_other_change {
+                VolumeClaimChange::OtherChange
+            } else if any_storage_size_change {
+                // Determine direction: compare first template that changed
+                for (cur, des) in current.iter().zip(desired.iter()) {
+                    let cur_qty = storage_request_quantity(cur);
+                    let des_qty = storage_request_quantity(des);
+                    if cur_qty != des_qty {
+                        let cur_bytes = cur_qty.as_ref().and_then(quantity_to_bytes);
+                        let des_bytes = des_qty.as_ref().and_then(quantity_to_bytes);
+                        match (cur_bytes, des_bytes) {
+                            (Some(c), Some(d)) if d > c => {
+                                return VolumeClaimChange::StorageSizeOnly(
+                                    StorageSizeChange::Expansion,
+                                );
+                            }
+                            (Some(_), Some(_)) => {
+                                return VolumeClaimChange::StorageSizeOnly(
+                                    StorageSizeChange::Decrease,
+                                );
+                            }
+                            _ => {
+                                return VolumeClaimChange::OtherChange;
+                            }
+                        }
+                    }
+                }
+                VolumeClaimChange::Unchanged
+            } else {
+                VolumeClaimChange::Unchanged
+            }
+        }
+    }
+}
+
+/// Return a copy of the PVC with the storage request removed, so the rest of the spec
+/// can be compared for equality.
+fn clear_storage_request(pvc: &PersistentVolumeClaim) -> PersistentVolumeClaim {
+    let mut copy = pvc.clone();
+    if let Some(spec) = copy.spec.as_mut() {
+        if let Some(resources) = spec.resources.as_mut() {
+            if let Some(requests) = resources.requests.as_mut() {
+                requests.remove("storage");
+            }
+        }
+    }
+    copy
+}
+
+/// Normalize a PVC template copy so that API-server-defaulted fields do not cause
+/// spurious differences during classification.
+///
+/// * Clears `status` (live PVCs carry `phase: Pending` etc.; generated ones do not).
+/// * Clears `metadata.creation_timestamp` (set by the API server on creation).
+/// * Defaults `spec.volume_mode` to `Filesystem` when `None` (the API server defaults it).
+fn normalize_pvc_template_for_comparison(pvc: &mut PersistentVolumeClaim) {
+    pvc.status = None;
+    pvc.metadata.creation_timestamp = None;
+    if let Some(spec) = pvc.spec.as_mut() {
+        if spec.volume_mode.is_none() {
+            spec.volume_mode = Some("Filesystem".to_string());
+        }
+    }
+}
+
+/// Compute the PVC names for a StatefulSet's volume claim templates.
+///
+/// PVC names follow the pattern `<template-name>-<statefulset-name>-<ordinal>`.
+pub fn pvc_names_for_statefulset(sts: &StatefulSet) -> Vec<(String, Vec<String>)> {
+    let sts_name = sts.name_any();
+    let replicas = sts.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+
+    let templates = sts
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref())
+        .cloned()
+        .unwrap_or_default();
+
+    templates
+        .into_iter()
+        .map(|t| {
+            let template_name = t.metadata.name.unwrap_or_default();
+            let pvc_names: Vec<String> = (0..replicas)
+                .map(|i| format!("{template_name}-{sts_name}-{i}"))
+                .collect();
+            (template_name, pvc_names)
+        })
+        .collect()
 }
 
 pub trait StatefulSetExt {
@@ -1982,6 +2281,313 @@ mod tests {
                 .unwrap()
                 .storage_class_name,
             Some("new".to_string())
+        );
+    }
+
+    fn pvc_template_with_storage(size: &str) -> PersistentVolumeClaim {
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some("kanidm-data".to_string()),
+                ..Default::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec {
+                storage_class_name: Some("standard".to_string()),
+                access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(std::collections::BTreeMap::from([(
+                        "storage".to_string(),
+                        Quantity(size.to_string()),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn sts_with_templates(templates: Vec<PersistentVolumeClaim>) -> StatefulSet {
+        let mut sts = generated_statefulset();
+        sts.spec.as_mut().unwrap().volume_claim_templates = Some(templates);
+        sts
+    }
+
+    #[test]
+    fn volume_claim_change_unchanged_when_templates_identical() {
+        let current = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_expansion_when_storage_increases() {
+        let current = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("5Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_decrease_when_storage_decreases() {
+        let current = sts_with_templates(vec![pvc_template_with_storage("5Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_other_when_storage_class_changes() {
+        let current = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        let mut desired = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        desired
+            .spec
+            .as_mut()
+            .unwrap()
+            .volume_claim_templates
+            .as_mut()
+            .unwrap()[0]
+            .spec
+            .as_mut()
+            .unwrap()
+            .storage_class_name = Some("fast".to_string());
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::OtherChange
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_other_when_both_size_and_class_change() {
+        let current = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        let mut desired = sts_with_templates(vec![pvc_template_with_storage("5Gi")]);
+        desired
+            .spec
+            .as_mut()
+            .unwrap()
+            .volume_claim_templates
+            .as_mut()
+            .unwrap()[0]
+            .spec
+            .as_mut()
+            .unwrap()
+            .storage_class_name = Some("fast".to_string());
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::OtherChange
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_unchanged_when_no_templates() {
+        let current = generated_statefulset();
+        let desired = generated_statefulset();
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::Unchanged
+        );
+    }
+
+    /// Build a PVC template that simulates what the API server returns for a live
+    /// StatefulSet volumeClaimTemplate: it carries `status`, `creationTimestamp`,
+    /// and other API-defaulted fields that a generated desired template lacks.
+    fn live_pvc_template_with_storage(size: &str) -> PersistentVolumeClaim {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaimStatus;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        use k8s_openapi::jiff::Timestamp;
+
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some("kanidm-data".to_string()),
+                creation_timestamp: Some(Time(Timestamp::from_second(1_700_000_000).unwrap())),
+                ..Default::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec {
+                storage_class_name: Some("standard".to_string()),
+                access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(std::collections::BTreeMap::from([(
+                        "storage".to_string(),
+                        Quantity(size.to_string()),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Pending".to_string()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn volume_claim_change_expansion_ignores_api_defaulted_fields() {
+        // A live current template with status, creationTimestamp, and no volume_mode
+        // vs a generated desired template with only the size increased must classify
+        // as StorageSizeOnly(Expansion), not OtherChange.
+        let current = sts_with_templates(vec![live_pvc_template_with_storage("1Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("5Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_decrease_ignores_api_defaulted_fields() {
+        // Analogous test for decrease: a live current template with API defaults
+        // vs a generated desired template with a smaller size must classify as
+        // StorageSizeOnly(Decrease), not OtherChange.
+        let current = sts_with_templates(vec![live_pvc_template_with_storage("5Gi")]);
+        let desired = sts_with_templates(vec![pvc_template_with_storage("1Gi")]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current, &desired),
+            super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease)
+        );
+    }
+
+    #[test]
+    fn volume_claim_change_other_when_real_field_differs_despite_api_defaults() {
+        // Even with API defaults normalized, a genuine non-storage field change
+        // (like storageClassName) must still classify as OtherChange.
+        let mut current = live_pvc_template_with_storage("1Gi");
+        current.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteOnce".to_string()]);
+        let mut desired = pvc_template_with_storage("1Gi");
+        desired.spec.as_mut().unwrap().access_modes = Some(vec!["ReadWriteMany".to_string()]);
+        let current_sts = sts_with_templates(vec![current]);
+        let desired_sts = sts_with_templates(vec![desired]);
+        assert_eq!(
+            super::classify_volume_claim_change(&current_sts, &desired_sts),
+            super::VolumeClaimChange::OtherChange
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Cache-hit routing decision tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cache_hit_route_sends_expansion_to_live_recheck() {
+        // Regression guard: expansion must never take the immediate SSA apply shortcut,
+        // because applying new volumeClaimTemplates gets 422 on clusters that don't
+        // support in-place template updates, which would mask the orphan-recreate
+        // recovery path. The strategy argument is true here because templates differ
+        // (expansion implies a size difference), but the helper must ignore it.
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion),
+                true,
+            ),
+            super::CacheHitRoute::LiveRecheck
+        );
+        // And even if the strategy were somehow not Apply (defensive), expansion
+        // must still route to live recheck.
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Expansion),
+                false,
+            ),
+            super::CacheHitRoute::LiveRecheck
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_rejects_decrease() {
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease),
+                true,
+            ),
+            super::CacheHitRoute::RejectDecrease
+        );
+        assert_eq!(
+            super::cache_hit_route(
+                &super::VolumeClaimChange::StorageSizeOnly(super::StorageSizeChange::Decrease),
+                false,
+            ),
+            super::CacheHitRoute::RejectDecrease
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_applies_unchanged_or_other_with_apply_strategy() {
+        // Unchanged + Apply strategy → immediate SSA apply (no live GET needed).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::Unchanged, true),
+            super::CacheHitRoute::Apply
+        );
+        // OtherChange + Apply strategy → immediate SSA apply (Kubernetes rejects
+        // immutable field changes with 422; that's the documented behavior and
+        // matches the pre-expansion behavior).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::OtherChange, true),
+            super::CacheHitRoute::Apply
+        );
+    }
+
+    #[test]
+    fn cache_hit_route_rechecks_when_strategy_requires_recreation() {
+        // Unchanged/OtherChange + Recreate strategy → live recheck (cache cannot
+        // be trusted for destructive decisions).
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::Unchanged, false),
+            super::CacheHitRoute::LiveRecheck
+        );
+        assert_eq!(
+            super::cache_hit_route(&super::VolumeClaimChange::OtherChange, false),
+            super::CacheHitRoute::LiveRecheck
+        );
+    }
+
+    #[test]
+    fn quantity_to_bytes_parses_common_suffixes() {
+        assert_eq!(
+            super::quantity_to_bytes(&Quantity("1Gi".to_string())),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            super::quantity_to_bytes(&Quantity("500Mi".to_string())),
+            Some(500 * 1024 * 1024)
+        );
+        assert_eq!(
+            super::quantity_to_bytes(&Quantity("2G".to_string())),
+            Some(2_000_000_000)
+        );
+        assert_eq!(
+            super::quantity_to_bytes(&Quantity("1Ti".to_string())),
+            Some(1024 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            super::quantity_to_bytes(&Quantity("1024".to_string())),
+            Some(1024)
+        );
+    }
+
+    #[test]
+    fn pvc_names_for_statefulset_generates_correct_names() {
+        let mut sts = generated_statefulset();
+        sts.metadata.name = Some("my-kanidm-default".to_string());
+        sts.spec.as_mut().unwrap().replicas = Some(3);
+        sts.spec.as_mut().unwrap().volume_claim_templates =
+            Some(vec![pvc_template_with_storage("1Gi")]);
+
+        let names = super::pvc_names_for_statefulset(&sts);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].0, "kanidm-data");
+        assert_eq!(
+            names[0].1,
+            vec![
+                "kanidm-data-my-kanidm-default-0",
+                "kanidm-data-my-kanidm-default-1",
+                "kanidm-data-my-kanidm-default-2",
+            ]
         );
     }
 }

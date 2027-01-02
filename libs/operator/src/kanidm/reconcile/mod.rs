@@ -19,11 +19,15 @@ use self::ingress::IngressExt;
 use self::secret::{SECRET_TYPE_LABEL, SecretExt, SecretType};
 use self::service::ServiceExt;
 use self::statefulset::{
-    StatefulSetApplyStrategy, StatefulSetExt, classify_statefulset_change,
-    preserve_defaulted_statefulset_fields,
+    CacheHitRoute, StatefulSetApplyStrategy, StatefulSetExt, StorageSizeChange, VolumeClaimChange,
+    cache_hit_route, classify_statefulset_change, classify_volume_claim_change,
+    preserve_defaulted_statefulset_fields, pvc_names_for_statefulset, quantity_to_bytes,
 };
 use self::status::StatusExt;
-use self::status::{is_kanidm_available, is_kanidm_initialized};
+use self::status::{
+    has_storage_expansion_not_supported, is_kanidm_available, is_kanidm_initialized,
+    patch_storage_expansion_not_supported,
+};
 use self::transport::resolve_backup_config;
 
 use crate::controller::context::KubeOperations;
@@ -44,6 +48,7 @@ use kaniop_k8s_util::resources::{get_image_tag, hash_secret_data};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::future::Future;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::{TryJoinAll, join_all, try_join_all};
@@ -51,7 +56,7 @@ use futures::stream::{self, StreamExt};
 use futures::try_join;
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::{Pod, Secret, Service};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret, Service};
 use kube::Resource;
 use kube::ResourceExt;
 use kube::api::{Api, AttachParams, Patch, PatchParams, PostParams};
@@ -79,6 +84,43 @@ const KANIDM_OPERATOR_NAME: &str = "kanidms.kaniop.rs";
 pub static KANIDM_FINALIZER: &str = "kanidms.kaniop.rs/finalizer";
 
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Requeue interval used while an applied StatefulSet is still converging (e.g. right after an
+/// orphan-recreate storage expansion, or during a rollout). The Kanidm status is derived from the
+/// StatefulSet reflector cache, which lags behind a freshly (re)created StatefulSet; a short requeue
+/// guarantees a follow-up reconcile refreshes the status instead of leaving it stale until the next
+/// watch event or the 24h default requeue.
+const PROGRESSING_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether a StatefulSet's status reflects a fully converged spec: the StatefulSet controller has
+/// observed the current generation and all desired replicas are available. A freshly (re)created
+/// StatefulSet has no/lagging status, so it is not converged and warrants a short requeue.
+fn statefulset_converged(sts: &StatefulSet) -> bool {
+    let desired_replicas = sts
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.replicas)
+        .unwrap_or(1);
+    let Some(status) = sts.status.as_ref() else {
+        return false;
+    };
+    let generation = sts.metadata.generation.unwrap_or(0);
+    if status.observed_generation.unwrap_or(0) < generation {
+        return false;
+    }
+    status.available_replicas.unwrap_or(0) >= desired_replicas
+}
+
+/// Requeue interval for a reconcile pass: short while any applied StatefulSet is still converging so
+/// the Kanidm status is refreshed promptly, otherwise the default long interval. An empty slice (no
+/// StatefulSet applied, e.g. upgrade blocked) uses the default interval.
+fn reconcile_requeue_interval(applied_statefulsets: &[StatefulSet]) -> Duration {
+    if applied_statefulsets.iter().all(statefulset_converged) {
+        DEFAULT_RECONCILE_INTERVAL
+    } else {
+        PROGRESSING_RECONCILE_INTERVAL
+    }
+}
 
 static LABELS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     BTreeMap::from([
@@ -612,6 +654,134 @@ async fn wait_for_statefulset_deletion(
     }
 }
 
+/// Expand PVCs for a StatefulSet when only the storage size increased.
+///
+/// Patches each PVC's `spec.resources.requests.storage` to the desired size only when
+/// the desired size is strictly greater than the current size. Returns `Ok(true)` if any
+/// PVCs were expanded, `Ok(false)` if none needed expansion. Returns an error if the
+/// patch fails.
+async fn expand_pvcs(
+    client: &kube::Client,
+    namespace: &str,
+    desired: &StatefulSet,
+) -> Result<bool> {
+    let pvc_api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
+    let pvc_names = pvc_names_for_statefulset(desired);
+    let mut expanded_any = false;
+
+    for (template_name, names) in &pvc_names {
+        // Get the desired storage size from the StatefulSet's volume claim templates
+        let desired_size = desired
+            .spec
+            .as_ref()
+            .and_then(|s| s.volume_claim_templates.as_ref())
+            .and_then(|templates| {
+                templates
+                    .iter()
+                    .find(|t| t.metadata.name.as_deref() == Some(template_name))
+            })
+            .and_then(|t| t.spec.as_ref())
+            .and_then(|s| s.resources.as_ref())
+            .and_then(|r| r.requests.as_ref())
+            .and_then(|req| req.get("storage"))
+            .cloned();
+
+        let Some(desired_qty) = desired_size else {
+            continue;
+        };
+
+        let desired_bytes = quantity_to_bytes(&desired_qty);
+
+        for pvc_name in names {
+            let current_pvc = match pvc_api.get_opt(pvc_name).await {
+                Ok(Some(pvc)) => pvc,
+                Ok(None) => {
+                    debug!(pvc = %pvc_name, "PVC not found, skipping expansion");
+                    continue;
+                }
+                Err(e) => {
+                    return Err(Error::kube_error(
+                        "get",
+                        "PersistentVolumeClaim",
+                        namespace,
+                        pvc_name,
+                        e,
+                    ));
+                }
+            };
+
+            let current_size = current_pvc
+                .spec
+                .as_ref()
+                .and_then(|s| s.resources.as_ref())
+                .and_then(|r| r.requests.as_ref())
+                .and_then(|req| req.get("storage"))
+                .cloned();
+
+            // Skip if already at desired size (string equality fast path)
+            if current_size.as_ref() == Some(&desired_qty) {
+                continue;
+            }
+
+            // Only patch when desired is strictly greater than current.
+            // This avoids shrinking out-of-band-expanded PVCs and pointless patches.
+            let should_expand = match (&current_size, &desired_bytes) {
+                (Some(current_qty), Some(desired_b)) => quantity_to_bytes(current_qty)
+                    .map(|current_b| *desired_b > current_b)
+                    .unwrap_or(false),
+                _ => {
+                    debug!(
+                        pvc = %pvc_name,
+                        namespace = %namespace,
+                        "skipping PVC expansion: unable to parse current or desired quantity"
+                    );
+                    false
+                }
+            };
+
+            if !should_expand {
+                debug!(
+                    pvc = %pvc_name,
+                    namespace = %namespace,
+                    current = ?current_size,
+                    desired = %desired_qty.0,
+                    "skipping PVC expansion: current size >= desired"
+                );
+                continue;
+            }
+
+            info!(
+                pvc = %pvc_name,
+                namespace = %namespace,
+                current = ?current_size,
+                desired = %desired_qty.0,
+                "expanding PVC storage"
+            );
+
+            let patch = serde_json::json!({
+                "spec": {
+                    "resources": {
+                        "requests": {
+                            "storage": desired_qty.0
+                        }
+                    }
+                }
+            });
+
+            pvc_api
+                .patch(pvc_name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map_err(|e| {
+                    Error::kube_error("patch", "PersistentVolumeClaim", namespace, pvc_name, e)
+                })?;
+
+            expanded_any = true;
+        }
+    }
+
+    Ok(expanded_any)
+}
+
 /// Persist the writer selection before making its endpoint available. A stale
 /// reconciler cannot silently re-pin a cluster: the resourceVersion precondition
 /// makes initial selection a compare-and-set against the current CR.
@@ -804,115 +974,295 @@ async fn validate_statefulset_replacement(
     })
 }
 
-async fn reconcile_statefulset(
+fn reconcile_statefulset(
     kanidm: Arc<Kanidm>,
     ctx: Arc<Context>,
     desired: StatefulSet,
-) -> Result<StatefulSet> {
-    let namespace = kanidm.namespace().unwrap();
-    let name = desired.name_any();
-    let cached_current = ctx.stores.stateful_set_store.find(|current| {
-        current.namespace().as_deref() == Some(namespace.as_str()) && current.name_any() == name
-    });
+) -> impl Future<Output = Result<StatefulSet>> + Send {
+    Box::pin(async move {
+        let namespace = kanidm.namespace().unwrap();
+        let name = desired.name_any();
+        let cached_current = ctx.stores.stateful_set_store.find(|current| {
+            current.namespace().as_deref() == Some(namespace.as_str()) && current.name_any() == name
+        });
 
-    // On a cold reflector cache, keep the normal create/update path GET-free. If the optimistic
-    // apply fails with HTTP 422, the object may already exist with an immutable conflict that the
-    // cache has not observed yet. Only 422 errors enter the live classification/recreate recovery
-    // path; 429, 5xx, 403, and transport errors are returned immediately and non-destructively.
-    let cache_miss_422_error = if let Some(cached_current) = cached_current {
-        let mut cached_desired = desired.clone();
-        preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
-        if classify_statefulset_change(cached_current.as_ref(), &cached_desired)
-            == StatefulSetApplyStrategy::Apply
-        {
-            return kanidm.apply(&ctx, cached_desired).await;
-        }
-        None
-    } else {
-        match kanidm.apply(&ctx, desired.clone()).await {
-            Ok(applied) => return Ok(applied),
-            Err(error) => {
-                // Only HTTP 422 can indicate an immutable-field conflict that is safe to
-                // recover from via delete/recreate. Arbitrary failures must not trigger
-                // destruction.
-                if is_kube_422(&error) {
-                    Some(error)
-                } else {
-                    return Err(error);
+        // On a cold reflector cache, keep the normal create/update path GET-free. If the optimistic
+        // apply fails with HTTP 422, the object may already exist with an immutable conflict that the
+        // cache has not observed yet. Only 422 errors enter the live classification/recreate recovery
+        // path; 429, 5xx, 403, and transport errors are returned immediately and non-destructively.
+        let cache_miss_422_error = if let Some(cached_current) = cached_current {
+            let mut cached_desired = desired.clone();
+            preserve_defaulted_statefulset_fields(&mut cached_desired, cached_current.as_ref());
+
+            // Route based on volume-claim classification: storage expansion must reach the live
+            // recheck (native-apply attempt followed by orphan-recreate recovery), not the immediate
+            // SSA apply shortcut. That shortcut would apply new volumeClaimTemplates and surface
+            // HTTP 422 from immutable fields on clusters that don't support in-place template
+            // updates, masking the orphan-recreate recovery path entirely.
+            let volume_claim_change =
+                classify_volume_claim_change(cached_current.as_ref(), &cached_desired);
+            let strategy_apply =
+                classify_statefulset_change(cached_current.as_ref(), &cached_desired)
+                    == StatefulSetApplyStrategy::Apply;
+            match cache_hit_route(&volume_claim_change, strategy_apply) {
+                CacheHitRoute::RejectDecrease => {
+                    return Err(Error::MissingData(format!(
+                        "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+                     PVCs cannot be shrunk. Revert the storage size change or create a new \
+                     StatefulSet with the desired size."
+                    )));
+                }
+                CacheHitRoute::Apply => {
+                    return kanidm.apply(&ctx, cached_desired).await;
+                }
+                CacheHitRoute::LiveRecheck => {
+                    debug!(
+                        resource.name = %name,
+                        resource.namespace = %namespace,
+                        ?volume_claim_change,
+                        "cache-hit path routing to live re-check"
+                    );
                 }
             }
-        }
-    };
-
-    // Never make a destructive decision from reflector state or an SSA error alone. Re-read the
-    // live object and classify it immediately before deletion; another actor or an earlier
-    // reconcile may already have converged the immutable fields while the cache was catching up.
-    let api = Api::<StatefulSet>::namespaced(ctx.kaniop_ctx.client.clone(), &namespace);
-    let Some(live_current) = api
-        .get_opt(&name)
-        .await
-        .map_err(|e| Error::kube_error("get", "StatefulSet", &namespace, &name, e))?
-    else {
-        return match cache_miss_422_error {
-            Some(error) => Err(error),
-            None => kanidm.apply(&ctx, desired).await,
+            None
+        } else {
+            match kanidm.apply(&ctx, desired.clone()).await {
+                Ok(applied) => return Ok(applied),
+                Err(error) => {
+                    // Only HTTP 422 can indicate an immutable-field conflict that is safe to
+                    // recover from via delete/recreate. Arbitrary failures must not trigger
+                    // destruction.
+                    if is_kube_422(&error) {
+                        Some(error)
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
         };
-    };
 
-    // Start from the original desired object again. Defaults copied from a stale reflector entry
-    // must not survive into the live re-check and become the reason for a recreation.
-    let mut live_desired = desired.clone();
-    preserve_defaulted_statefulset_fields(&mut live_desired, &live_current);
-    match classify_statefulset_change(&live_current, &live_desired) {
-        StatefulSetApplyStrategy::Apply => match cache_miss_422_error {
-            Some(error) => Err(error),
-            None => kanidm.apply(&ctx, live_desired).await,
-        },
-        StatefulSetApplyStrategy::Recreate { .. } => {
-            // An update 422 can combine an immutable conflict with independently-invalid desired
-            // state. Validate the replacement as a dry-run CREATE before deleting the live object,
-            // so create-time validation runs without the existing object's immutable-update check.
-            validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
-
-            // Re-read and reclassify immediately before destruction. Another actor or an earlier
-            // reconcile may have changed the live immutable fields or PVC-retention semantics.
-            let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
-                Error::kube_error(
-                    "re-read before deletion",
-                    "StatefulSet",
-                    &namespace,
-                    &name,
-                    e,
-                )
-            })?
-            else {
-                return kanidm.apply(&ctx, live_desired).await;
+        // Never make a destructive decision from reflector state or an SSA error alone. Re-read the
+        // live object and classify it immediately before deletion; another actor or an earlier
+        // reconcile may already have converged the immutable fields while the cache was catching up.
+        let api = Api::<StatefulSet>::namespaced(ctx.kaniop_ctx.client.clone(), &namespace);
+        let Some(live_current) = api
+            .get_opt(&name)
+            .await
+            .map_err(|e| Error::kube_error("get", "StatefulSet", &namespace, &name, e))?
+        else {
+            return match cache_miss_422_error {
+                Some(error) => Err(error),
+                None => kanidm.apply(&ctx, desired).await,
             };
-            let mut latest_desired = live_desired.clone();
-            preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
+        };
 
-            match classify_statefulset_change(&latest_current, &latest_desired) {
-                StatefulSetApplyStrategy::Apply => kanidm.apply(&ctx, latest_desired).await,
-                StatefulSetApplyStrategy::Recreate { immutable_fields } => {
-                    // Validate the replacement StatefulSet via a dry-run CREATE before deleting
-                    // the live object. This prevents deleting on a mixed 422 (immutable conflict
-                    // + independently-invalid desired state) where the replacement would still
-                    // be rejected by the API.
-                    validate_statefulset_replacement(&api, &latest_desired, &namespace, &name)
-                        .await?;
+        // Start from the original desired object again. Defaults copied from a stale reflector entry
+        // must not survive into the live re-check and become the reason for a recreation.
+        let mut live_desired = desired.clone();
+        preserve_defaulted_statefulset_fields(&mut live_desired, &live_current);
 
-                    info!(resource.name = %name, resource.namespace = %namespace, ?immutable_fields, "recreating StatefulSet because immutable fields changed");
-                    kanidm.delete(&ctx, &latest_current).await?;
-                    ctx.kaniop_ctx
-                        .metrics
-                        .reconcile_deploy_delete_create_inc("StatefulSet", "immutable_spec");
-                    wait_for_statefulset_deletion(ctx.kaniop_ctx.client.clone(), &namespace, &name)
+        // Handle PVC expansion: when only the storage size changed, try applying with the new
+        // volumeClaimTemplates first (for clusters with native support). If that fails with 422,
+        // fall back to orphan-recreate recovery: expand PVCs, delete the StatefulSet with orphan
+        // propagation (so pods and PVCs survive), then recreate it with the new templates.
+        let volume_claim_change = classify_volume_claim_change(&live_current, &live_desired);
+        match &volume_claim_change {
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion) => {
+                // If the storage class already reported that it does not support volume
+                // expansion for this generation, skip the expansion entirely. When the
+                // user edits the spec (generation bumps), the condition is dropped by
+                // generate_status_conditions and expansion is retried.
+                if has_storage_expansion_not_supported(&kanidm) {
+                    debug!(
+                        resource.name = %name,
+                        resource.namespace = %namespace,
+                        "storage expansion already reported as unsupported for this generation; skipping"
+                    );
+                    return Ok(live_current);
+                }
+
+                debug!(
+                    resource.name = %name,
+                    resource.namespace = %namespace,
+                    "storage expansion detected, attempting apply with new templates"
+                );
+
+                // Try applying with the new templates first (native K8s support path)
+                match kanidm.apply(&ctx, live_desired.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(error) if is_kube_422(&error) => {
+                        // Native support not available; fall through to orphan-recreate recovery
+                        info!(
+                            resource.name = %name,
+                            resource.namespace = %namespace,
+                            "native StatefulSet volumeClaimTemplate update not supported, \
+                             using orphan-recreate recovery for storage expansion"
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+
+                // Orphan-recreate recovery path:
+                // 1. Expand PVCs
+                match expand_pvcs(&ctx.kaniop_ctx.client, &namespace, &live_desired).await {
+                    Ok(_) => {}
+                    Err(e) if is_volume_expansion_unsupported(&e) => {
+                        // The storage class does not support volume expansion.
+                        // Record the failure as a condition and return Ok so the
+                        // reconciler does not retry indefinitely.
+                        let error_message = e.to_string();
+                        warn!(
+                            resource.name = %name,
+                            resource.namespace = %namespace,
+                            "PVC expansion failed: storage class does not support volume expansion"
+                        );
+                        let message = format!(
+                            "PVC storage expansion is not supported: the storage class must support volume expansion. {error_message}"
+                        );
+                        patch_storage_expansion_not_supported(&kanidm, &ctx, &message).await?;
+                        return Ok(live_current);
+                    }
+                    Err(e) => return Err(e),
+                }
+
+                // 2. Validate the replacement via dry-run CREATE
+                validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
+
+                // 3. Re-read and reclassify immediately before destruction
+                let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
+                    Error::kube_error(
+                        "re-read before deletion",
+                        "StatefulSet",
+                        &namespace,
+                        &name,
+                        e,
+                    )
+                })?
+                else {
+                    // StatefulSet gone; just apply desired
+                    return kanidm.apply(&ctx, live_desired).await;
+                };
+
+                let mut latest_desired = live_desired.clone();
+                preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
+
+                // 4. Re-classify; if no longer StorageSizeOnly(Expansion), just apply normally
+                let latest_change = classify_volume_claim_change(&latest_current, &latest_desired);
+                if !matches!(
+                    latest_change,
+                    VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Expansion)
+                ) {
+                    // Converged or changed by another actor; apply normally
+                    return kanidm.apply(&ctx, latest_desired).await;
+                }
+
+                // 5. Delete the StatefulSet with ORPHAN propagation (pods and PVCs survive)
+                info!(
+                    resource.name = %name,
+                    resource.namespace = %namespace,
+                    "deleting StatefulSet with orphan propagation for storage expansion; \
+                     pods and PVCs will be adopted by the recreated StatefulSet"
+                );
+
+                let delete_params = kube::api::DeleteParams {
+                    propagation_policy: Some(kube::api::PropagationPolicy::Orphan),
+                    ..Default::default()
+                };
+
+                match api.delete(&name, &delete_params).await {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(ae)) if ae.code == 404 => {
+                        // Already gone; just apply desired
+                        return kanidm.apply(&ctx, latest_desired).await;
+                    }
+                    Err(e) => {
+                        return Err(Error::kube_error(
+                            "delete",
+                            "StatefulSet",
+                            &namespace,
+                            &name,
+                            e,
+                        ));
+                    }
+                }
+
+                ctx.kaniop_ctx
+                    .metrics
+                    .reconcile_deploy_delete_create_inc("StatefulSet", "storage_expansion");
+
+                // 6. Wait for deletion to complete
+                wait_for_statefulset_deletion(ctx.kaniop_ctx.client.clone(), &namespace, &name)
+                    .await?;
+
+                // 7. Apply the StatefulSet with NEW volumeClaimTemplates; it adopts existing pods
+                //    via selector and existing PVCs by name
+                return kanidm.apply(&ctx, latest_desired).await;
+            }
+            VolumeClaimChange::StorageSizeOnly(StorageSizeChange::Decrease) => {
+                return Err(Error::MissingData(format!(
+                    "cannot decrease PVC storage for StatefulSet {namespace}/{name}. \
+                 PVCs cannot be shrunk. Revert the storage size change or create a new \
+                 StatefulSet with the desired size."
+                )));
+            }
+            VolumeClaimChange::Unchanged | VolumeClaimChange::OtherChange => {}
+        }
+
+        match classify_statefulset_change(&live_current, &live_desired) {
+            StatefulSetApplyStrategy::Apply => match cache_miss_422_error {
+                Some(error) => Err(error),
+                None => kanidm.apply(&ctx, live_desired).await,
+            },
+            StatefulSetApplyStrategy::Recreate { .. } => {
+                // An update 422 can combine an immutable conflict with independently-invalid desired
+                // state. Validate the replacement as a dry-run CREATE before deleting the live object,
+                // so create-time validation runs without the existing object's immutable-update check.
+                validate_statefulset_replacement(&api, &live_desired, &namespace, &name).await?;
+
+                // Re-read and reclassify immediately before destruction. Another actor or an earlier
+                // reconcile may have changed the live immutable fields or PVC-retention semantics.
+                let Some(latest_current) = api.get_opt(&name).await.map_err(|e| {
+                    Error::kube_error(
+                        "re-read before deletion",
+                        "StatefulSet",
+                        &namespace,
+                        &name,
+                        e,
+                    )
+                })?
+                else {
+                    return kanidm.apply(&ctx, live_desired).await;
+                };
+                let mut latest_desired = live_desired.clone();
+                preserve_defaulted_statefulset_fields(&mut latest_desired, &latest_current);
+
+                match classify_statefulset_change(&latest_current, &latest_desired) {
+                    StatefulSetApplyStrategy::Apply => kanidm.apply(&ctx, latest_desired).await,
+                    StatefulSetApplyStrategy::Recreate { immutable_fields } => {
+                        // Validate the replacement StatefulSet via a dry-run CREATE before deleting
+                        // the live object. This prevents deleting on a mixed 422 (immutable conflict
+                        // + independently-invalid desired state) where the replacement would still
+                        // be rejected by the API.
+                        validate_statefulset_replacement(&api, &latest_desired, &namespace, &name)
+                            .await?;
+
+                        info!(resource.name = %name, resource.namespace = %namespace, ?immutable_fields, "recreating StatefulSet because immutable fields changed");
+                        kanidm.delete(&ctx, &latest_current).await?;
+                        ctx.kaniop_ctx
+                            .metrics
+                            .reconcile_deploy_delete_create_inc("StatefulSet", "immutable_spec");
+                        wait_for_statefulset_deletion(
+                            ctx.kaniop_ctx.client.clone(),
+                            &namespace,
+                            &name,
+                        )
                         .await?;
-                    kanidm.apply(&ctx, latest_desired).await
+                        kanidm.apply(&ctx, latest_desired).await
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 /// Return true only when the error structurally wraps a Kubernetes HTTP 422 response.
@@ -924,9 +1274,21 @@ fn is_kube_422(error: &Error) -> bool {
     )
 }
 
+/// Return true when the error indicates that PVC volume expansion is not supported
+/// by the storage class (HTTP 403 with a message about resize support).
+fn is_volume_expansion_unsupported(error: &Error) -> bool {
+    match error {
+        Error::KubeError(_, cause) => match cause.as_ref() {
+            kube::Error::Api(ae) => ae.code == 403 && ae.message.contains("must support resize"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod statefulset_recreate_recovery_tests {
-    use super::{Error, is_kube_422};
+    use super::{Error, is_kube_422, is_volume_expansion_unsupported};
 
     fn kube_api_error(code: u16) -> Error {
         Error::KubeError(
@@ -935,6 +1297,18 @@ mod statefulset_recreate_recovery_tests {
                 code,
                 message: "test".to_string(),
                 reason: "test".to_string(),
+                ..Default::default()
+            }))),
+        )
+    }
+
+    fn kube_api_error_with_message(code: u16, message: &str) -> Error {
+        Error::KubeError(
+            "test error".to_string(),
+            Box::new(kube::Error::Api(Box::new(kube::error::Status {
+                code,
+                message: message.to_string(),
+                reason: "Forbidden".to_string(),
                 ..Default::default()
             }))),
         )
@@ -965,6 +1339,128 @@ mod statefulset_recreate_recovery_tests {
     fn recreate_recovery_rejects_400_and_403() {
         assert!(!is_kube_422(&kube_api_error(400)));
         assert!(!is_kube_422(&kube_api_error(403)));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_matches_ci_error_message() {
+        let msg = r#"persistentvolumeclaims "kanidm-data-test-pvc-expansion-default-0" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize"#;
+        let error = kube_api_error_with_message(403, msg);
+        assert!(is_volume_expansion_unsupported(&error));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_other_403() {
+        let error = kube_api_error_with_message(403, "some other forbidden error");
+        assert!(!is_volume_expansion_unsupported(&error));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_422_and_5xx() {
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(422)));
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(500)));
+        assert!(!is_volume_expansion_unsupported(&kube_api_error(502)));
+    }
+
+    #[test]
+    fn volume_expansion_unsupported_rejects_non_kube_errors() {
+        let error = Error::MissingData("test".to_string());
+        assert!(!is_volume_expansion_unsupported(&error));
+    }
+}
+
+#[cfg(test)]
+mod requeue_interval_tests {
+    use super::{
+        DEFAULT_RECONCILE_INTERVAL, PROGRESSING_RECONCILE_INTERVAL, reconcile_requeue_interval,
+        statefulset_converged,
+    };
+
+    use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec, StatefulSetStatus};
+    use kube::api::ObjectMeta;
+
+    fn sts(
+        generation: i64,
+        observed_generation: Option<i64>,
+        replicas: i32,
+        available_replicas: Option<i32>,
+    ) -> StatefulSet {
+        StatefulSet {
+            metadata: ObjectMeta {
+                generation: Some(generation),
+                ..Default::default()
+            },
+            spec: Some(StatefulSetSpec {
+                replicas: Some(replicas),
+                ..Default::default()
+            }),
+            status: Some(StatefulSetStatus {
+                observed_generation,
+                available_replicas,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn fresh_recreated_statefulset_without_status_is_not_converged() {
+        let mut fresh = sts(1, None, 2, None);
+        fresh.status = None;
+        assert!(!statefulset_converged(&fresh));
+    }
+
+    #[test]
+    fn stale_observed_generation_is_not_converged() {
+        assert!(!statefulset_converged(&sts(3, Some(2), 2, Some(2))));
+    }
+
+    #[test]
+    fn missing_observed_generation_is_not_converged() {
+        assert!(!statefulset_converged(&sts(1, None, 1, Some(1))));
+    }
+
+    #[test]
+    fn fewer_available_replicas_than_desired_is_not_converged() {
+        assert!(!statefulset_converged(&sts(1, Some(1), 2, Some(1))));
+        assert!(!statefulset_converged(&sts(1, Some(1), 2, None)));
+    }
+
+    #[test]
+    fn fully_available_statefulset_is_converged() {
+        assert!(statefulset_converged(&sts(1, Some(1), 2, Some(2))));
+    }
+
+    #[test]
+    fn defaults_to_one_replica_when_unset() {
+        let mut single = sts(1, Some(1), 1, Some(1));
+        single.spec.as_mut().unwrap().replicas = None;
+        assert!(statefulset_converged(&single));
+    }
+
+    #[test]
+    fn requeue_is_short_while_any_statefulset_is_progressing() {
+        let converged = sts(1, Some(1), 2, Some(2));
+        let fresh = sts(1, None, 2, None);
+        assert_eq!(
+            reconcile_requeue_interval(&[converged, fresh]),
+            PROGRESSING_RECONCILE_INTERVAL
+        );
+        assert_eq!(
+            reconcile_requeue_interval(&[sts(1, Some(1), 2, Some(1))]),
+            PROGRESSING_RECONCILE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn requeue_is_default_when_all_statefulsets_converged() {
+        assert_eq!(
+            reconcile_requeue_interval(&[sts(1, Some(1), 2, Some(2))]),
+            DEFAULT_RECONCILE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn requeue_is_default_when_no_statefulset_applied() {
+        assert_eq!(reconcile_requeue_interval(&[]), DEFAULT_RECONCILE_INTERVAL);
     }
 }
 
@@ -1266,7 +1762,21 @@ async fn reconcile(
         try_join_all(Vec::new())
     };
 
-    let (_, admin_secret_changed, replication_secrets_changed, _, _, _, _, _, _, _, _, _, _) = try_join!(
+    let (
+        _,
+        admin_secret_changed,
+        replication_secrets_changed,
+        applied_statefulsets,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = try_join!(
         sts_delete_futures,
         admin_secret_future,
         replication_secret_futures,
@@ -1351,7 +1861,10 @@ async fn reconcile(
         }
     }
 
-    Ok((Action::requeue(DEFAULT_RECONCILE_INTERVAL), changed))
+    Ok((
+        Action::requeue(reconcile_requeue_interval(&applied_statefulsets)),
+        changed,
+    ))
 }
 
 async fn cleanup(kanidm: Arc<Kanidm>, ctx: Arc<Context>) -> Result<(Action, bool)> {

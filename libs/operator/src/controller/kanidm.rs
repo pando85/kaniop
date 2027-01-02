@@ -28,6 +28,9 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 use tracing::{debug, trace};
 
+/// Longest wait for a complete Kanidm response, so that a lost answer cannot block a reconcile.
+const KANIDM_REQUEST_TIMEOUT_SECONDS: u64 = 60;
+
 pub trait KanidmResource: ResourceExt {
     /// Returns the KanidmRef from the resource's spec
     fn kanidm_ref_spec(&self) -> &KanidmRef;
@@ -326,6 +329,7 @@ impl KanidmClients {
             })?
             .address(address)
             .connect_timeout(5)
+            .request_timeout(KANIDM_REQUEST_TIMEOUT_SECONDS)
             .build()
             .map_err(|e| {
                 Error::KanidmClientError("failed to build Kanidm client".to_string(), Box::new(e))
