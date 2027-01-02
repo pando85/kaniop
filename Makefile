@@ -390,7 +390,7 @@ e2e:	## prepare e2e tests environment
 	kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.0/standard-install.yaml; \
 	kubectl wait --for=condition=established crd/httproutes.gateway.networking.k8s.io --timeout=60s; \
 	kubectl create namespace $(KANIOP_NAMESPACE); \
-	helm install kaniop ./charts/kaniop $(HELM_PARAMS); \
+	helm install kaniop ./charts/kaniop $(HELM_PARAMS) --timeout 10m; \
 	ITERATION=1; \
 	while [ $$ITERATION -le 20 ]; do \
 		if kubectl -n $(KANIOP_NAMESPACE) get deploy $(KANIOP_NAMESPACE) | grep -q '1/1' && kubectl -n $(KANIOP_NAMESPACE) get deploy $(KANIOP_NAMESPACE)-webhook | grep -q '1/1'; then \

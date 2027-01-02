@@ -81,7 +81,16 @@ detect_snapshotter() {
 
 echo "Pulling Silo image and loading into kind cluster..."
 docker_platform="$(docker_platform_for_host)"
-docker pull --platform "${docker_platform}" "$SILO_IMAGE"
+pull_retries=0
+until docker pull --platform "${docker_platform}" "$SILO_IMAGE"; do
+    pull_retries=$((pull_retries + 1))
+    if [ "$pull_retries" -ge 3 ]; then
+        echo "ERROR: Failed to pull Silo image after $pull_retries attempts"
+        exit 1
+    fi
+    echo "Docker pull failed (attempt $pull_retries), retrying in 5s..."
+    sleep 5
+done
 # Bypass `kind load` because it uses `ctr images import --all-platforms`, which fails
 # when manifest lists reference platform variants not present locally (Kind issue #4224).
 # Use `docker save` piped directly to `ctr import --digests` without `--all-platforms`.

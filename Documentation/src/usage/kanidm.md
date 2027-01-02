@@ -158,10 +158,29 @@ spec:
 ```
 
 In this example `site-a` uses the 10Gi `fast` volume, while `site-b` falls back
-to the 1Gi `standard` volume from `spec.storage`. The API rejects additions,
-changes, and removals to `spec.storage` after creating the Kanidm resource, and
-likewise to `storage` for any existing replica group. Groups are matched by name,
-so reordering them and editing unrelated fields is allowed.
+to the 1Gi `standard` volume from `spec.storage`. The PVC storage size
+(`volumeClaimTemplate.spec.resources.requests.storage`) can be increased to expand
+the underlying PVCs, provided the storage class supports volume expansion. This allows
+GitOps workflows to reflect PVC resizing without creating permanent drift.
+
+When you increase the storage size, the operator patches the existing PVCs and recreates
+the StatefulSet with orphan deletion propagation so running pods and their PVCs are not
+deleted. The recreated StatefulSet adopts the existing pods via label selector and the
+existing PVCs by name, so there is no pod restart. If the Kubernetes cluster natively
+supports StatefulSet `volumeClaimTemplate` updates, the operator uses that path instead.
+
+If the storage class does not support volume expansion, the operator reports a
+`StorageExpansion=False` condition (reason `VolumeExpansionNotSupported`) on the Kanidm
+status and does not retry the expansion. The condition is cleared when the spec changes
+(generation bumps), so a new expansion attempt is made on the next reconciliation.
+
+Storage decreases are not supported because PVCs cannot be shrunk. Attempts to decrease
+the storage size will be rejected by the operator with a clear error message.
+
+Other storage fields (type, storage class, access modes, etc.) are immutable after
+creation and enforced by Kubernetes at the StatefulSet level. Attempts to change these
+fields will be rejected when the operator applies the StatefulSet update. Groups are
+matched by name, so reordering them and editing unrelated fields is allowed.
 
 New replica groups can choose their own storage when they are added. When
 replication is enabled, every replica group's effective storage must use a
