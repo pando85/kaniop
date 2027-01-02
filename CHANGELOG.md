@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.27.3](https://github.com/pando85/kaniop/tree/v0.27.3) - 2027-01-02
+
+### Fixed
+
+- chart: Apply dnsConfig to the operator pods ([f8e3bb4](https://github.com/pando85/kaniop/commit/f8e3bb48b8c72b6eb4842054737205ce0f7ff2ae))
+- group: Preserve condition transition times across reconciles ([2a25ce5](https://github.com/pando85/kaniop/commit/2a25ce52cda121afa391bf6b4b4cf711e7bfc276))
+- kanidm: Requeue while StatefulSet converges to avoid stale status ([18289ec](https://github.com/pando85/kaniop/commit/18289ec52ea91e2edb5bfcda4164b692953dc7ed))
+
+### Build
+
+- deps: Update Rust crate rust-s3 to v0.39.2 ([61563c0](https://github.com/pando85/kaniop/commit/61563c077fdd5f081c40a77ffdbe424a23b52516))
+- deps: Update Rust crate reqwest to v0.13.6 ([e07d43d](https://github.com/pando85/kaniop/commit/e07d43d2cad5b3b85143750dc668934c3c5d59fc))
+- deps: Update Rust crate cron to 0.18 ([de001ad](https://github.com/pando85/kaniop/commit/de001adec8602c2f8e6a8bde1860cd7e7ac45045))
+- deps: Update Rust crate serde_json to v1.0.158 ([25fb4cb](https://github.com/pando85/kaniop/commit/25fb4cbe2481b9036bd774a73852feb6dae20c8b))
+- deps: Update Rust crate uuid to v1.30.1 ([bf91ad1](https://github.com/pando85/kaniop/commit/bf91ad1fe4774a8fdba60e3691e5f53816098732))
+- deps: Update Rust crate thiserror to v2.0.28 ([e8fec16](https://github.com/pando85/kaniop/commit/e8fec1670618164dd2795120641aef33db918c68))
+- deps: Update Rust crate thiserror to v2.0.30 ([d457345](https://github.com/pando85/kaniop/commit/d457345cea65badd56cd7a0ce162fc70205df08a))
+- deps: Update Rust crate jiff to v1.2.0 ([035d067](https://github.com/pando85/kaniop/commit/035d0679d85e4a3724c24bfa50e6bee3567b9072))
+- deps: Update pre-commit hook renovatebot/pre-commit-hooks to v45.60.8 ([9d9a402](https://github.com/pando85/kaniop/commit/9d9a402724c73c995fe004c0770d0efa9c945e82))
+- deps: Update actions/download-artifact action to v8 ([d6093df](https://github.com/pando85/kaniop/commit/d6093df1f5fd0a24bb83a7f79a17064d31c62456))
+- deps: Update Rust crate anyhow to v1.0.106 ([ebbaae8](https://github.com/pando85/kaniop/commit/ebbaae816ab8ac74374fed0c60f8c4accaaf4f54))
+- deps: Update pre-commit hook renovatebot/pre-commit-hooks to v45.61.0 ([14c2ed3](https://github.com/pando85/kaniop/commit/14c2ed31e2b6873f8fd5a486ad715b79bba8c426))
+- deps: Update Rust crate thiserror to v2.0.31 ([6fac9ec](https://github.com/pando85/kaniop/commit/6fac9ecd25d907ca57591d0233fd8c41ff0d2955))
+- deps: Update Rust crate cron to 0.20 ([404ad55](https://github.com/pando85/kaniop/commit/404ad554ed106742bb66f983cc2d4cba3e723e6e))
+
 ## [v0.27.2](https://github.com/pando85/kaniop/tree/v0.27.2) - 2026-12-28
 
 ### Fixed
