@@ -6,6 +6,7 @@ use kaniop_group::crd::{
 use kaniop_operator::kanidm::crd::Kanidm;
 
 use std::ops::Not;
+use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Event;
 use k8s_openapi::jiff::Timestamp;
@@ -1297,6 +1298,47 @@ e2e_test!(group_resource_version_stable_with_multiple_mails, {
         group_final.resource_version(),
         initial_rv,
         "Resource version must not change (no reconcile loop)"
+    );
+
+    group_api
+        .delete(name, &DeleteParams::default())
+        .await
+        .unwrap();
+});
+
+e2e_test!(group_status_stable_across_periodic_reconcile, {
+    let name = "test-group-status-stable-periodic";
+    let s = setup_kanidm_connection(KANIDM_NAME).await;
+
+    let group_spec = json!({
+        "kanidmRef": {"name": KANIDM_NAME},
+        "mail": ["test-group-status-stable-periodic@example.com"],
+    });
+    let group = KanidmGroup::new(name, serde_json::from_value(group_spec).unwrap());
+    let group_api = Api::<KanidmGroup>::namespaced(s.client.clone(), "default");
+    group_api
+        .create(&PostParams::default(), &group)
+        .await
+        .unwrap();
+
+    wait_for(group_api.clone(), name, is_group("MailUpdated")).await;
+    wait_for(group_api.clone(), name, is_group_ready()).await;
+    tokio::time::sleep(stabilization_delay()).await;
+    let before = group_api.get(name).await.unwrap();
+
+    // Longer than the default `idmReconcileIntervalSeconds` (60), so that at least one
+    // periodic reconcile happens.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+
+    let after = group_api.get(name).await.unwrap();
+    assert_eq!(
+        after.status.unwrap().conditions,
+        before.status.as_ref().unwrap().conditions,
+        "conditions must not change on a periodic reconcile"
+    );
+    assert_eq!(
+        after.metadata.resource_version, before.metadata.resource_version,
+        "resource version must not change on a periodic reconcile"
     );
 
     group_api

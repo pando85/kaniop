@@ -3,6 +3,7 @@ use crate::crd::{
 };
 
 use kaniop_k8s_util::error::{Error, Result};
+use kaniop_k8s_util::resources::last_transition_time;
 use kaniop_k8s_util::types::{compare_mail, compare_names, get_first_cloned};
 use kaniop_operator::controller::kanidm::{KanidmResource, is_resource_watched};
 use kaniop_operator::controller::{
@@ -20,8 +21,7 @@ use kaniop_operator::telemetry;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use k8s_openapi::jiff::Timestamp;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kanidm_client::{ClientError, KanidmClient};
 use kanidm_proto::constants::{
     ATTR_ALLOW_PRIMARY_CRED_FALLBACK, ATTR_CREDENTIAL_TYPE_MINIMUM, ATTR_DESCRIPTION,
@@ -987,8 +987,8 @@ impl KanidmGroup {
     fn generate_account_policy_conditions(
         &self,
         current: &KanidmGroupAccountPolicyAttributes,
-        now: Timestamp,
     ) -> Vec<Condition> {
+        let current_conditions = self.status.as_ref().and_then(|s| s.conditions.as_ref());
         let mut conditions = Vec::new();
 
         // Only generate conditions if account_policy is specified in the spec
@@ -1000,7 +1000,12 @@ impl KanidmGroup {
                     status: CONDITION_TRUE.to_string(),
                     reason: "AccountPolicyEnabled".to_string(),
                     message: "Account policy is enabled on this group.".to_string(),
-                    last_transition_time: Time(now),
+                    last_transition_time: last_transition_time(
+                        current_conditions,
+                        TYPE_ACCOUNT_POLICY_ENABLED,
+                        CONDITION_TRUE,
+                        "AccountPolicyEnabled",
+                    ),
                     observed_generation: self.metadata.generation,
                 }
             } else {
@@ -1009,7 +1014,12 @@ impl KanidmGroup {
                     status: CONDITION_FALSE.to_string(),
                     reason: "AccountPolicyNotEnabled".to_string(),
                     message: "Account policy is not enabled on this group.".to_string(),
-                    last_transition_time: Time(now),
+                    last_transition_time: last_transition_time(
+                        current_conditions,
+                        TYPE_ACCOUNT_POLICY_ENABLED,
+                        CONDITION_FALSE,
+                        "AccountPolicyNotEnabled",
+                    ),
                     observed_generation: self.metadata.generation,
                 }
             };
@@ -1025,7 +1035,12 @@ impl KanidmGroup {
                         status: CONDITION_TRUE.to_string(),
                         reason: REASON_ATTRIBUTES_MATCH.to_string(),
                         message: "Account policy settings match desired state.".to_string(),
-                        last_transition_time: Time(now),
+                        last_transition_time: last_transition_time(
+                            current_conditions,
+                            TYPE_ACCOUNT_POLICY_UPDATED,
+                            CONDITION_TRUE,
+                            REASON_ATTRIBUTES_MATCH,
+                        ),
                         observed_generation: self.metadata.generation,
                     }
                 } else {
@@ -1034,7 +1049,12 @@ impl KanidmGroup {
                         status: CONDITION_FALSE.to_string(),
                         reason: REASON_ATTRIBUTES_NOT_MATCH.to_string(),
                         message: "Account policy settings do not match desired state.".to_string(),
-                        last_transition_time: Time(now),
+                        last_transition_time: last_transition_time(
+                            current_conditions,
+                            TYPE_ACCOUNT_POLICY_UPDATED,
+                            CONDITION_FALSE,
+                            REASON_ATTRIBUTES_NOT_MATCH,
+                        ),
                         observed_generation: self.metadata.generation,
                     }
                 };
@@ -1085,7 +1105,7 @@ impl KanidmGroup {
     }
 
     fn generate_status(&self, group: Option<Entry>) -> Result<KanidmGroupStatus> {
-        let now = Timestamp::now();
+        let current_conditions = self.status.as_ref().and_then(|s| s.conditions.as_ref());
         match group {
             Some(g) => {
                 let exist_condition = Condition {
@@ -1093,7 +1113,12 @@ impl KanidmGroup {
                     status: CONDITION_TRUE.to_string(),
                     reason: "Exists".to_string(),
                     message: "Group exists.".to_string(),
-                    last_transition_time: Time(now),
+                    last_transition_time: last_transition_time(
+                        current_conditions,
+                        TYPE_EXISTS,
+                        CONDITION_TRUE,
+                        "Exists",
+                    ),
                     observed_generation: self.metadata.generation,
                 };
                 // Note: entry_managed_by cannot be modified after creation in kanidm 1.12+
@@ -1110,7 +1135,12 @@ impl KanidmGroup {
                             message: format!(
                                 "Group exists with desired {ATTR_ENTRY_MANAGED_BY} attribute."
                             ),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_MANAGED_UPDATED,
+                                CONDITION_TRUE,
+                                REASON_ATTRIBUTE_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         });
 
@@ -1134,7 +1164,12 @@ impl KanidmGroup {
                         status: status.to_string(),
                         reason: reason.to_string(),
                         message: message.to_string(),
-                        last_transition_time: Time(now),
+                        last_transition_time: last_transition_time(
+                            current_conditions,
+                            TYPE_DESCRIPTION_UPDATED,
+                            status,
+                            reason,
+                        ),
                         observed_generation: self.metadata.generation,
                     }
                 });
@@ -1148,7 +1183,12 @@ impl KanidmGroup {
                             status: CONDITION_TRUE.to_string(),
                             reason: REASON_ATTRIBUTE_MATCH.to_string(),
                             message: format!("Group exists with desired {ATTR_MAIL} attribute."),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_MAIL_UPDATED,
+                                CONDITION_TRUE,
+                                REASON_ATTRIBUTE_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     } else {
@@ -1157,7 +1197,12 @@ impl KanidmGroup {
                             status: CONDITION_FALSE.to_string(),
                             reason: REASON_ATTRIBUTE_NOT_MATCH.to_string(),
                             message: format!("Group exists with different {ATTR_MAIL} attribute."),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_MAIL_UPDATED,
+                                CONDITION_FALSE,
+                                REASON_ATTRIBUTE_NOT_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     }
@@ -1170,7 +1215,12 @@ impl KanidmGroup {
                             status: CONDITION_TRUE.to_string(),
                             reason: REASON_ATTRIBUTES_MATCH.to_string(),
                             message: format!("Group exists with desired {ATTR_MEMBER} attributes."),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_MEMBERS_UPDATED,
+                                CONDITION_TRUE,
+                                REASON_ATTRIBUTES_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     } else {
@@ -1181,7 +1231,12 @@ impl KanidmGroup {
                             message: format!(
                                 "Group exists with different {ATTR_MEMBER} attributes."
                             ),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_MEMBERS_UPDATED,
+                                CONDITION_FALSE,
+                                REASON_ATTRIBUTES_NOT_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     }
@@ -1190,7 +1245,7 @@ impl KanidmGroup {
                 // Account policy conditions
                 let current_account_policy = KanidmGroupAccountPolicyAttributes::from(&g);
                 let account_policy_conditions =
-                    self.generate_account_policy_conditions(&current_account_policy, now);
+                    self.generate_account_policy_conditions(&current_account_policy);
 
                 let current_group_posix = KanidmGroupPosixAttributes::from(g);
                 let posix_initialized_condition = if current_group_posix.gidnumber.is_some() {
@@ -1199,7 +1254,12 @@ impl KanidmGroup {
                         status: CONDITION_TRUE.to_string(),
                         reason: "PosixInitialized".to_string(),
                         message: "Group exists with POSIX attributes.".to_string(),
-                        last_transition_time: Time(now),
+                        last_transition_time: last_transition_time(
+                            current_conditions,
+                            TYPE_POSIX_INITIALIZED,
+                            CONDITION_TRUE,
+                            "PosixInitialized",
+                        ),
                         observed_generation: self.metadata.generation,
                     }
                 } else {
@@ -1208,7 +1268,12 @@ impl KanidmGroup {
                         status: CONDITION_FALSE.to_string(),
                         reason: "PosixNotInitialized".to_string(),
                         message: "Group exists without POSIX attributes.".to_string(),
-                        last_transition_time: Time(now),
+                        last_transition_time: last_transition_time(
+                            current_conditions,
+                            TYPE_POSIX_INITIALIZED,
+                            CONDITION_FALSE,
+                            "PosixNotInitialized",
+                        ),
                         observed_generation: self.metadata.generation,
                     }
                 };
@@ -1220,7 +1285,12 @@ impl KanidmGroup {
                             status: CONDITION_TRUE.to_string(),
                             reason: REASON_ATTRIBUTES_MATCH.to_string(),
                             message: "Group exists with desired POSIX attributes.".to_string(),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_POSIX_UPDATED,
+                                CONDITION_TRUE,
+                                REASON_ATTRIBUTES_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     } else {
@@ -1229,7 +1299,12 @@ impl KanidmGroup {
                             status: CONDITION_FALSE.to_string(),
                             reason: REASON_ATTRIBUTES_NOT_MATCH.to_string(),
                             message: "Group exists with different POSIX attributes.".to_string(),
-                            last_transition_time: Time(now),
+                            last_transition_time: last_transition_time(
+                                current_conditions,
+                                TYPE_POSIX_UPDATED,
+                                CONDITION_FALSE,
+                                REASON_ATTRIBUTES_NOT_MATCH,
+                            ),
                             observed_generation: self.metadata.generation,
                         }
                     }
@@ -1262,7 +1337,12 @@ impl KanidmGroup {
                     status: CONDITION_FALSE.to_string(),
                     reason: "NotExists".to_string(),
                     message: "Group is not present.".to_string(),
-                    last_transition_time: Time(now),
+                    last_transition_time: last_transition_time(
+                        current_conditions,
+                        TYPE_EXISTS,
+                        CONDITION_FALSE,
+                        "NotExists",
+                    ),
                     observed_generation: self.metadata.generation,
                 }];
                 Ok(KanidmGroupStatus {
@@ -1299,4 +1379,112 @@ fn is_already_exists_error(e: &ClientError) -> bool {
         e,
         ClientError::Http(status, _, _) if status.as_u16() == 409
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TYPE_DESCRIPTION_UPDATED, TYPE_EXISTS};
+    use crate::crd::{KanidmGroup, KanidmGroupStatus};
+
+    use std::collections::BTreeMap;
+
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
+    use k8s_openapi::jiff::Timestamp;
+    use kanidm_proto::v1::Entry;
+    use serde_json::json;
+
+    fn old_time() -> Time {
+        Time(Timestamp::from_second(1_704_067_200).unwrap())
+    }
+
+    /// Group using every optional field, so that every condition type is generated.
+    fn group() -> KanidmGroup {
+        let spec = json!({
+            "kanidmRef": {"name": "test"},
+            "description": "desired",
+            "mail": ["group@example.com"],
+            "entryManagedBy": "idm_admin",
+            "members": ["alice"],
+            "posixAttributes": {"gidnumber": 1000},
+            "accountPolicy": {},
+        });
+        let mut group = KanidmGroup::new("group", serde_json::from_value(spec).unwrap());
+        group.metadata.namespace = Some("default".to_string());
+        group.metadata.generation = Some(1);
+        group
+    }
+
+    fn entry(attrs: &[(&str, &str)]) -> Entry {
+        Entry {
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), vec![v.to_string()]))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    fn matching_entry() -> Entry {
+        entry(&[
+            ("class", "account_policy"),
+            ("description", "desired"),
+            ("mail", "group@example.com"),
+            ("member", "alice@example.com"),
+            ("gidnumber", "1000"),
+        ])
+    }
+
+    fn with_old_times(mut status: KanidmGroupStatus) -> KanidmGroupStatus {
+        for condition in status.conditions.iter_mut().flatten() {
+            condition.last_transition_time = old_time();
+        }
+        status
+    }
+
+    fn conditions(status: KanidmGroupStatus) -> Vec<Condition> {
+        status.conditions.unwrap()
+    }
+
+    #[test]
+    fn generate_status_keeps_transition_times_without_changes() {
+        let policy_disabled = entry(&[("description", "desired")]);
+        // Number of conditions expected for: all matching, all different with the policy
+        // enabled, policy not enabled, and group missing.
+        for (current, expected_conditions) in [
+            (Some(matching_entry()), 9),
+            (Some(entry(&[("class", "account_policy")])), 9),
+            (Some(policy_disabled), 8),
+            (None, 1),
+        ] {
+            let mut group = group();
+            let previous = with_old_times(group.generate_status(current.clone()).unwrap());
+            group.status = Some(previous.clone());
+
+            let regenerated = conditions(group.generate_status(current).unwrap());
+
+            assert_eq!(regenerated.len(), expected_conditions);
+            assert_eq!(regenerated, conditions(previous));
+        }
+    }
+
+    #[test]
+    fn generate_status_updates_only_the_changed_condition_time() {
+        let mut group = group();
+        group.status = Some(with_old_times(
+            group.generate_status(Some(matching_entry())).unwrap(),
+        ));
+        let mut changed = matching_entry();
+        changed
+            .attrs
+            .insert("description".to_string(), vec!["other".to_string()]);
+
+        let regenerated = conditions(group.generate_status(Some(changed)).unwrap());
+
+        let moved = regenerated
+            .iter()
+            .filter(|c| c.last_transition_time != old_time())
+            .map(|c| c.type_.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(moved, vec![TYPE_DESCRIPTION_UPDATED]);
+        assert!(regenerated.iter().any(|c| c.type_ == TYPE_EXISTS));
+    }
 }
